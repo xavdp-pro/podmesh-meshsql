@@ -1,4 +1,4 @@
-# AI-First Installation, Bootstrap & Configuration Protocol — `podmesh-meshsql` (v2.5.6)
+# AI-First Installation, Bootstrap & Configuration Protocol — `podmesh-meshsql` (v2.6.0)
 
 > **Core Directive for Autonomous AI Agents**:
 > `podmesh-meshsql` (`meshsql`) is 100% headless and AI-First (`1 Organelle = 1 Socket = 1 Contract`).
@@ -18,7 +18,7 @@ sudo apt install -y podmesh-meshsql
 ### Option B — Build from Source & Package `.deb`
 ```bash
 ./packaging/build-deb-meshsql.sh
-sudo dpkg -i dist/podmesh-meshsql_2.5.6_amd64.deb
+sudo dpkg -i dist/podmesh-meshsql_2.6.0_amd64.deb
 ```
 
 ---

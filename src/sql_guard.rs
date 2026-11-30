@@ -16,13 +16,44 @@ use serde::{Deserialize, Serialize};
 use sqlparser::ast::{Expr, LockType, Query, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::{GenericDialect, MySqlDialect};
 use sqlparser::parser::Parser;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SqlDialectProfile {
     #[default]
     Standard,
     MysqlCompat,
+}
+
+#[derive(Clone)]
+struct CachedWriteTemplate {
+    rewritten_sql: Arc<String>,
+    needs_timestamp_materialization: bool,
+}
+
+const TEMPLATE_SHARDS: usize = 8;
+const MAX_TEMPLATES_PER_SHARD: usize = 512;
+
+fn shard_idx(profile: SqlDialectProfile, sql: &str) -> usize {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    profile.hash(&mut h);
+    sql.hash(&mut h);
+    (h.finish() as usize) & (TEMPLATE_SHARDS - 1)
+}
+
+fn read_template_shards() -> &'static [Mutex<HashMap<(SqlDialectProfile, String), Arc<String>>>; TEMPLATE_SHARDS] {
+    static CACHE: OnceLock<[Mutex<HashMap<(SqlDialectProfile, String), Arc<String>>>; TEMPLATE_SHARDS]> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::with_capacity(64))))
+}
+
+fn write_template_shards() -> &'static [Mutex<HashMap<(SqlDialectProfile, String), CachedWriteTemplate>>; TEMPLATE_SHARDS] {
+    static CACHE: OnceLock<[Mutex<HashMap<(SqlDialectProfile, String), CachedWriteTemplate>>; TEMPLATE_SHARDS]> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::with_capacity(64))))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +82,21 @@ pub fn validate_and_normalize_write_sql(
             code: "EmptyStatement",
             message: "SQL statement cannot be empty".to_string(),
         });
+    }
+
+    // A3.1 Fast-path: check sharded validated write template cache before invoking sqlparser
+    let sidx = shard_idx(profile, trimmed);
+    if let Ok(guard) = write_template_shards()[sidx].lock() {
+        if let Some(entry) = guard.get(&(profile, trimmed.to_string())) {
+            return if entry.needs_timestamp_materialization {
+                Ok(materialize_deterministic_now(
+                    entry.rewritten_sql.as_str(),
+                    leader_now_iso,
+                ))
+            } else {
+                Ok(entry.rewritten_sql.as_ref().clone())
+            };
+        }
     }
 
     let upper = trimmed.to_ascii_uppercase();
@@ -93,15 +139,35 @@ pub fn validate_and_normalize_write_sql(
 
     inspect_statement_ast(&stmts[0], true)?;
 
-    // 3. Controlled normalization (deterministic leader timestamp + MySQL compat rewrites)
-    let mut out = if profile == SqlDialectProfile::MysqlCompat {
+    // 3. Controlled normalization (MySQL compat rewrites cached per template; timestamps materialized per tx)
+    let rewritten = if profile == SqlDialectProfile::MysqlCompat {
         rewrite_mysql_idioms(trimmed)?
     } else {
         trimmed.to_string()
     };
 
-    out = materialize_deterministic_now(&out, leader_now_iso);
-    Ok(out)
+    let rewritten_upper = rewritten.to_ascii_uppercase();
+    let needs_ts =
+        rewritten_upper.contains("NOW()") || rewritten_upper.contains("CURRENT_TIMESTAMP");
+
+    if let Ok(mut guard) = write_template_shards()[sidx].lock() {
+        if guard.len() >= MAX_TEMPLATES_PER_SHARD {
+            guard.clear();
+        }
+        guard.insert(
+            (profile, trimmed.to_string()),
+            CachedWriteTemplate {
+                rewritten_sql: Arc::new(rewritten.clone()),
+                needs_timestamp_materialization: needs_ts,
+            },
+        );
+    }
+
+    if needs_ts {
+        Ok(materialize_deterministic_now(&rewritten, leader_now_iso))
+    } else {
+        Ok(rewritten)
+    }
 }
 
 /// Validates a read-only query (`SELECT` / `EXPLAIN`) and rejects mutating or locking constructs.
@@ -115,6 +181,14 @@ pub fn validate_read_only_sql(
             code: "EmptyStatement",
             message: "SQL query cannot be empty".to_string(),
         });
+    }
+
+    // A3.1 Fast-path: check sharded validated read template cache before invoking sqlparser
+    let sidx = shard_idx(profile, trimmed);
+    if let Ok(guard) = read_template_shards()[sidx].lock() {
+        if let Some(valid) = guard.get(&(profile, trimmed.to_string())) {
+            return Ok(valid.as_ref().clone());
+        }
     }
 
     let stmts = match profile {
@@ -154,7 +228,15 @@ pub fn validate_read_only_sql(
         }
     }
 
-    Ok(trimmed.to_string())
+    let out = trimmed.to_string();
+    if let Ok(mut guard) = read_template_shards()[sidx].lock() {
+        if guard.len() >= MAX_TEMPLATES_PER_SHARD {
+            guard.clear();
+        }
+        guard.insert((profile, out.clone()), Arc::new(out.clone()));
+    }
+
+    Ok(out)
 }
 
 fn inspect_statement_ast(stmt: &Statement, is_write_path: bool) -> Result<(), GuardError> {
@@ -250,13 +332,25 @@ fn materialize_deterministic_now(sql: &str, leader_now_iso: &str) -> String {
             i += 1;
             continue;
         }
-        if !in_single && !in_double && i + 5 <= bytes.len() {
+        if !in_single && !in_double {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if prev_ok && bytes[i..i + 5].eq_ignore_ascii_case(b"NOW()") {
+            if prev_ok && i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"NOW()") {
                 out.push('\'');
                 out.push_str(&leader_now_iso.replace('\'', "''"));
                 out.push('\'');
                 i += 5;
+                continue;
+            }
+            if prev_ok
+                && i + 17 <= bytes.len()
+                && bytes[i..i + 17].eq_ignore_ascii_case(b"CURRENT_TIMESTAMP")
+                && (i + 17 == bytes.len()
+                    || !(bytes[i + 17].is_ascii_alphanumeric() || bytes[i + 17] == b'_'))
+            {
+                out.push('\'');
+                out.push_str(&leader_now_iso.replace('\'', "''"));
+                out.push('\'');
+                i += 17;
                 continue;
             }
         }

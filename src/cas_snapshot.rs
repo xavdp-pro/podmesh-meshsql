@@ -130,9 +130,7 @@ impl CasSnapshotStore {
             f.sync_all()?;
         }
         fs::rename(&tmp, &target)?;
-        if let Ok(dir_f) = File::open(parent) {
-            let _ = dir_f.sync_all();
-        }
+        File::open(parent)?.sync_all()?;
         Ok(digest)
     }
 

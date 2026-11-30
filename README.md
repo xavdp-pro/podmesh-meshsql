@@ -1,8 +1,8 @@
-# PodMesh MeshSQL (`podmesh-meshsql` v2.5.6)
+# PodMesh MeshSQL (`podmesh-meshsql` v2.6.0)
 
 [**AI-First Install & Config**](AI_INSTALL_AND_CONFIG.md) · [Intent](INTENT.md) · [Law](LAW.md) · [Lineage](LINEAGE.md) · [Agents](AGENTS.md) · [Dedication](DEDICATION.md)
 
-> **Sovereign 1-to-N P2P Distributed SQL Engine · `#![forbid(unsafe_code)]` Rust Core · `OpenRaft 0.9.21` + Bundled SQLite WAL (`>= 3.51.3`) · Differential `64 KiB` `BLAKE3` MeshFS CAS Snapshots · Quarantine & Automatic Generation Self-Healing · `RANGE` WORM & `HASH` Multi-Raft Partitioning**
+> **Sovereign 1-to-N P2P Distributed SQL Engine · `#![forbid(unsafe_code)]` Rust Core · `OpenRaft 0.9.21` + Single-`fdatasync` Segment Log + Bundled SQLite WAL (`>= 3.51.3`) · Adaptive `SuperBatch` Group-Commit Coalescer · `meshsql/f1` Multiplexed Binary Wire Protocol · Differential `64 KiB` `BLAKE3` MeshFS CAS Snapshots · Automatic Generation Self-Healing · `RANGE` WORM & `HASH` Multi-Raft Partitioning**
 
 `podmesh-meshsql` (`meshsql`) brings the zero-ceremony **`1 -> 2 -> 3+` peer-to-peer elasticity and `BLAKE3` Content-Addressable Storage deduplication of [`podmesh-meshfs`](https://github.com/xavdp-pro/podmesh-meshfs)** to relational SQL databases.
 

@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 pub mod cas_snapshot;
+pub mod f1_proto;
 pub mod partition;
 pub mod raft_group;
+pub mod segment_log;
 pub mod server;
 pub mod sql_guard;
 
@@ -16,7 +18,7 @@ mod tests {
         assert_safe_sqlite_version, ParameterizedStatement, ReadConsistency, SqlParam,
         TopologyPolicy,
     };
-    use crate::server::{build_http_router, spawn_uds_listener};
+    use crate::server::{serve_multiplexed_tcp, spawn_uds_listener};
     use crate::sql_guard::{
         validate_and_normalize_write_sql, validate_read_only_sql, SqlDialectProfile,
     };
@@ -52,9 +54,9 @@ mod tests {
         .await
         .unwrap();
 
-        let app = build_http_router(node.clone());
+        let n_srv = node.clone();
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = serve_multiplexed_tcp(listener, n_srv, std::future::pending::<()>()).await;
         });
 
         (node, url, handle)
@@ -610,5 +612,162 @@ mod tests {
         node.shutdown().await;
         uds_handle.abort();
         handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_7_f1_binary_tcp_coalescer_and_power_loss_replay() {
+        use crate::f1_proto::{
+            put_str16, put_str32, MSF1_AUTH_OK, MSF1_MAGIC, OP_QUERY, OP_TX, STATUS_OK_QUERY,
+            STATUS_OK_TX, TAG_INT64, TAG_TEXT,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join("n1");
+        let cas = dir.path().join("cas");
+
+        let (node, url, handle) = spawn_test_node("cluster-f1", 1, &state_dir, &cas, true).await;
+        let grp = node.get_writable_group("main").await.unwrap();
+        grp.wait_for_leader(Duration::from_secs(3)).await.unwrap();
+
+        // 1. Connect via MSF1 binary TCP on the SAME port as HTTP!
+        let host_port = url.strip_prefix("http://").unwrap();
+        let mut tcp = TcpStream::connect(host_port).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+
+        // Handshake
+        let mut hs = Vec::new();
+        hs.extend_from_slice(MSF1_MAGIC);
+        hs.extend_from_slice(&(TEST_TOKEN.len() as u16).to_le_bytes());
+        hs.extend_from_slice(TEST_TOKEN.as_bytes());
+        tcp.write_all(&hs).await.unwrap();
+        let mut ok_buf = [0u8; 4];
+        tcp.read_exact(&mut ok_buf).await.unwrap();
+        assert_eq!(&ok_buf, MSF1_AUTH_OK);
+
+        // Create table via node API, then fire 16 concurrent writes through WriteCoalescer!
+        node.execute_routed_write(
+            &["main".into()],
+            "c0".into(),
+            "ddl-1".into(),
+            vec![ParameterizedStatement {
+                sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL) STRICT"
+                    .into(),
+                params: vec![],
+            }],
+            SqlDialectProfile::Standard,
+        )
+        .await
+        .unwrap();
+
+        let mut futs = Vec::new();
+        for i in 1..=16i64 {
+            let n = node.clone();
+            futs.push(tokio::spawn(async move {
+                n.execute_routed_write(
+                    &["main".into()],
+                    format!("w-{}", i),
+                    format!("req-{}", i),
+                    vec![ParameterizedStatement {
+                        sql: "INSERT INTO items (id, label) VALUES (?, ?)".into(),
+                        params: vec![SqlParam::Int(i), SqlParam::Text(format!("item-{}", i))],
+                    }],
+                    SqlDialectProfile::Standard,
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        for f in futs {
+            assert!(f.await.unwrap().ok);
+        }
+
+        // Send a binary MSF1 OP_TX + OP_QUERY over the TCP stream
+        let mut tx_body = Vec::new();
+        tx_body.extend_from_slice(&42u32.to_le_bytes()); // req_seq = 42
+        tx_body.push(OP_TX);
+        put_str16(&mut tx_body, "main");
+        tx_body.push(0); // Standard dialect
+        put_str16(&mut tx_body, "f1-cli");
+        put_str16(&mut tx_body, "f1-tx-17");
+        tx_body.extend_from_slice(&1u32.to_le_bytes()); // 1 stmt
+        put_str32(&mut tx_body, "INSERT INTO items (id, label) VALUES (?, ?)");
+        tx_body.extend_from_slice(&2u16.to_le_bytes());
+        tx_body.push(TAG_INT64);
+        tx_body.extend_from_slice(&17i64.to_le_bytes());
+        tx_body.push(TAG_TEXT);
+        put_str32(&mut tx_body, "item-17");
+
+        tcp.write_all(&(tx_body.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        tcp.write_all(&tx_body).await.unwrap();
+
+        let mut flen = [0u8; 4];
+        tcp.read_exact(&mut flen).await.unwrap();
+        let mut fresp = vec![0u8; u32::from_le_bytes(flen) as usize];
+        tcp.read_exact(&mut fresp).await.unwrap();
+        assert_eq!(u32::from_le_bytes([fresp[0], fresp[1], fresp[2], fresp[3]]), 42);
+        assert_eq!(fresp[4], STATUS_OK_TX);
+
+        let mut q_body = Vec::new();
+        q_body.extend_from_slice(&43u32.to_le_bytes());
+        q_body.push(OP_QUERY);
+        put_str16(&mut q_body, "main");
+        q_body.push(0); // Standard
+        q_body.push(0); // Linearizable
+        put_str32(&mut q_body, "SELECT COUNT(*) FROM items");
+        q_body.extend_from_slice(&0u16.to_le_bytes());
+        tcp.write_all(&(q_body.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        tcp.write_all(&q_body).await.unwrap();
+
+        tcp.read_exact(&mut flen).await.unwrap();
+        let mut qresp = vec![0u8; u32::from_le_bytes(flen) as usize];
+        tcp.read_exact(&mut qresp).await.unwrap();
+        assert_eq!(qresp[4], STATUS_OK_QUERY);
+
+        drop(tcp);
+        node.shutdown().await;
+        handle.abort();
+
+        // 2. Simulate physical power loss:
+        //    (a) Append torn partial bytes to `seg.bin`
+        //    (b) Roll back `state.db` by deleting rows `10..=17` and rewinding `last_applied`
+        let seg_path = state_dir.join("groups/main/raft_log/seg.bin");
+        {
+            let mut sf = OpenOptions::new().append(true).open(&seg_path).unwrap();
+            sf.write_all(b"MSLG_TORN_TRAILING_RECORD").unwrap();
+        }
+        let db_path = state_dir.join("groups/main/generations/gen-1/state.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM items WHERE id >= 10", []).unwrap();
+            conn.execute("DELETE FROM _meshsql_dedup", []).unwrap();
+            conn.execute("DELETE FROM _meshsql_meta WHERE k = 'last_applied'", [])
+                .unwrap();
+        }
+
+        // Restart node -> torn tail MUST be truncated and all 17 committed items replayed (`RPO = 0`!)
+        let (node2, _url2, handle2) =
+            spawn_test_node("cluster-f1", 1, &state_dir, &cas, true).await;
+        let grp2 = node2.get_writable_group("main").await.unwrap();
+        grp2.wait_for_leader(Duration::from_secs(3)).await.unwrap();
+
+        let check = grp2
+            .execute_query(
+                "SELECT COUNT(*) FROM items",
+                vec![],
+                SqlDialectProfile::Standard,
+                ReadConsistency::Linearizable,
+            )
+            .await
+            .unwrap();
+        assert_eq!(check.rows[0][0], serde_json::json!(17));
+
+        node2.shutdown().await;
+        handle2.abort();
     }
 }

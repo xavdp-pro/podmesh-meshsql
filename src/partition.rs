@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +81,7 @@ pub struct MeshSqlNode {
     pub cas_store: CasSnapshotStore,
     pub cluster_token: String,
     pub bootstrap_single: bool,
+    fast_groups: StdRwLock<BTreeMap<String, Arc<SqlRaftGroup>>>,
     active_groups: RwLock<BTreeMap<String, Arc<SqlRaftGroup>>>,
     catalog: RwLock<PartitionCatalogFile>,
 }
@@ -151,12 +152,18 @@ impl MeshSqlNode {
             cas_store,
             cluster_token: cluster_token.to_string(),
             bootstrap_single,
+            fast_groups: StdRwLock::new(active_groups.clone()),
             active_groups: RwLock::new(active_groups),
             catalog: RwLock::new(catalog),
         }))
     }
 
     pub async fn get_writable_group(&self, group_id: &str) -> Result<Arc<SqlRaftGroup>, String> {
+        if let Ok(fg) = self.fast_groups.read() {
+            if let Some(grp) = fg.get(group_id) {
+                return Ok(grp.clone());
+            }
+        }
         {
             let cat = self.catalog.read().await;
             if let Some(desc) = cat.partitions.get(group_id) {
@@ -267,7 +274,10 @@ impl MeshSqlNode {
 
         {
             let mut groups = self.active_groups.write().await;
-            groups.insert(partition_id.to_string(), grp);
+            groups.insert(partition_id.to_string(), grp.clone());
+            if let Ok(mut fg) = self.fast_groups.write() {
+                fg.insert(partition_id.to_string(), grp);
+            }
         }
         {
             let mut cat = self.catalog.write().await;
@@ -315,6 +325,9 @@ impl MeshSqlNode {
             return Err("[CannotSealMain] Default 'main' group cannot be sealed".to_string());
         }
         let grp = {
+            if let Ok(mut fg) = self.fast_groups.write() {
+                fg.remove(partition_id);
+            }
             let mut groups = self.active_groups.write().await;
             groups.remove(partition_id).ok_or_else(|| {
                 format!(
@@ -329,7 +342,7 @@ impl MeshSqlNode {
             .seal_cas_snapshot()
             .await
             .map_err(|e| format!("[SealSnapshotError] {}", e))?;
-        let _ = grp.raft.shutdown().await;
+        grp.shutdown().await;
 
         let sealed_dir = self.state_dir.join("sealed").join(partition_id);
         self.cas_store
@@ -355,8 +368,11 @@ impl MeshSqlNode {
         if partition_id == "main" {
             return Err("[CannotDropMain] Default 'main' group cannot be dropped".to_string());
         }
+        if let Ok(mut fg) = self.fast_groups.write() {
+            fg.remove(partition_id);
+        }
         if let Some(grp) = self.active_groups.write().await.remove(partition_id) {
-            let _ = grp.raft.shutdown().await;
+            grp.shutdown().await;
         }
         let updated = {
             let mut cat = self.catalog.write().await;
@@ -533,6 +549,9 @@ impl MeshSqlNode {
     }
 
     pub async fn shutdown(&self) {
+        if let Ok(mut fg) = self.fast_groups.write() {
+            fg.clear();
+        }
         let groups: Vec<Arc<SqlRaftGroup>> = {
             let mut g = self.active_groups.write().await;
             let vals = g.values().cloned().collect();
@@ -540,7 +559,7 @@ impl MeshSqlNode {
             vals
         };
         for grp in groups {
-            let _ = grp.raft.shutdown().await;
+            grp.shutdown().await;
         }
     }
 }

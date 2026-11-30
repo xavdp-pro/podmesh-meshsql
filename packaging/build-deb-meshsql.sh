@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# PodMesh MeshSQL v2.5.6 — Debian 13 (Trixie) Package Builder
+# PodMesh MeshSQL v2.6.0 — Debian 13 (Trixie) Package Builder
 # Packaging & Security Invariants:
 #  - Enforces 0755 on ./ and OS directories; 0700 on /etc/meshsql & /var/lib/meshsql
 #  - Debian 13 usrmerge compliance (/usr/lib/systemd/system/meshsql.service)
@@ -12,7 +12,7 @@ set -euo pipefail
 umask 0022
 
 PKG_NAME="podmesh-meshsql"
-PKG_VERSION="2.5.6"
+PKG_VERSION="2.6.0"
 PKG_ARCH="amd64"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$(mktemp -d /tmp/build-${PKG_NAME}.XXXXXX)"

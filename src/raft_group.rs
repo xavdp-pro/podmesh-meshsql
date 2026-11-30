@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `OpenRaft 0.9.21` (`storage-v2`) Deterministic SQL State Machine, Group-Commit Applier,
-//! Quarantine Generation Self-Healing, and Elastic `1 -> 2 -> 3+` Peer Membership.
+//! `OpenRaft 0.9.21` (`storage-v2`) Deterministic SQL State Machine, Single-`fdatasync` Segment
+//! Log Integration (`A1`), Work-Conserving `SuperBatch` Write Coalescer (`A2`), Zero-RTT / Pinned
+//! Reader Fast-Path (`A3`), Direct `MSF1` Binary Row Encoder (`A4`), Quarantine Self-Healing, and
+//! Elastic `1 -> 2 -> 3+` Peer Membership (`#![forbid(unsafe_code)]`).
 
 use crate::cas_snapshot::{CasSnapshotStore, SnapshotManifest};
+use crate::f1_proto::{
+    encode_f1_error, extract_err_code, finalize_f1_frame, put_sqlite_value_ref, put_str16,
+    STATUS_OK_QUERY,
+};
+use crate::segment_log::SegmentLogStore;
 use crate::sql_guard::{
     validate_and_normalize_write_sql, validate_read_only_sql, SqlDialectProfile,
 };
@@ -15,24 +22,24 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
+use openraft::storage::RaftStateMachine;
 use openraft::{
-    BasicNode, Config as RaftConfig, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState,
-    Raft, RaftLogReader, RaftSnapshotBuilder, Snapshot, SnapshotMeta, StorageError, StorageIOError,
-    StoredMembership, Vote,
+    BasicNode, Config as RaftConfig, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, Raft,
+    RaftSnapshotBuilder, ServerState, Snapshot, SnapshotMeta, StorageError, StorageIOError,
+    StoredMembership,
 };
 use rusqlite::types::Value as RusqliteValue;
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Write};
-use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock as StdRwLock};
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 
 /// Minimum bundled SQLite version (`3.51.3` = `3_051_003`) required per Council `P0` audit
 /// to include the upstream fix for the `WAL-reset` corruption bug.
@@ -45,12 +52,34 @@ pub fn assert_safe_sqlite_version() -> io::Result<String> {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "Bundled SQLite {} ({}) is older than mandatory 3.51.3 ({})",
-                ver, num, MIN_SAFE_SQLITE_VERSION_NUMBER
+                "Bundled SQLite {} ({}) is older than mandatory WAL-reset-safe 3.51.3 (3051003)",
+                ver, num
             ),
         ));
     }
     Ok(ver)
+}
+
+mod hex_blob_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct HexEnvelope {
+        #[serde(rename = "$hex")]
+        hex: String,
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        HexEnvelope {
+            hex: hex::encode(bytes),
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let env = HexEnvelope::deserialize(deserializer)?;
+        hex::decode(&env.hex).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +90,8 @@ pub enum SqlParam {
     Int(i64),
     Float(f64),
     Text(String),
+    #[serde(with = "hex_blob_serde")]
+    Blob(Vec<u8>),
 }
 
 impl SqlParam {
@@ -71,6 +102,7 @@ impl SqlParam {
             SqlParam::Int(i) => RusqliteValue::Integer(*i),
             SqlParam::Float(f) => RusqliteValue::Real(*f),
             SqlParam::Text(s) => RusqliteValue::Text(s.clone()),
+            SqlParam::Blob(b) => RusqliteValue::Blob(b.clone()),
         }
     }
 }
@@ -82,15 +114,22 @@ pub struct ParameterizedStatement {
     pub params: Vec<SqlParam>,
 }
 
-/// Deterministic, bounded transaction envelope replicated through OpenRaft.
+/// Deterministic, bounded client transaction envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionCommand {
-    pub protocol_version: u32,
+    pub protocol_version: u16,
     pub group_id: String,
     pub client_id: String,
     pub request_id: String,
     pub statements: Vec<ParameterizedStatement>,
     pub materialized_at_utc: String,
+}
+
+/// Coalesced Raft payload (`SuperBatch` of `1..=128` independent client `TransactionCommand`s
+/// sharing a single Raft `fdatasync` and a single outer SQLite WAL transaction).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaftWriteBatch {
+    pub commands: Vec<TransactionCommand>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,10 +157,8 @@ pub enum ReadConsistency {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TopologyPolicy {
-    /// `1` -> 1 Voter; `2` -> 1 Voter + 1 Caught-Up Hot Learner; `3+` -> All Full Voters (`quorum = floor(N/2)+1`)
     #[default]
     ElasticAuto,
-    /// Promotes every added node to Voter immediately (at `N=2`, `quorum = 2/2`, 0 server failures tolerated)
     StrictQuorum,
 }
 
@@ -165,8 +202,8 @@ pub struct TopologyStatus {
 
 openraft::declare_raft_types!(
     pub SqlRaftTypes:
-        D = TransactionCommand,
-        R = TxApplyResult,
+        D = RaftWriteBatch,
+        R = Vec<TxApplyResult>,
         NodeId = u64,
         Node = BasicNode,
         Entry = Entry<SqlRaftTypes>,
@@ -185,315 +222,278 @@ fn storage_err(msg: impl std::fmt::Display) -> StorageError<u64> {
     .into()
 }
 
-/// Durable SQLite WAL store for OpenRaft votes, committed marker, and log entries (`raft.sqlite`).
-#[derive(Clone)]
-pub struct DurableLogStore {
-    conn: Arc<Mutex<Connection>>,
-}
-
-impl DurableLogStore {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(path).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA busy_timeout = 5000;
-             CREATE TABLE IF NOT EXISTS raft_meta (
-                 k TEXT PRIMARY KEY,
-                 v TEXT NOT NULL
-             ) STRICT;
-             CREATE TABLE IF NOT EXISTS raft_logs (
-                 idx INTEGER PRIMARY KEY,
-                 entry_json TEXT NOT NULL
-             ) STRICT;",
-        )
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
-    }
-
-    fn set_meta<T: Serialize>(&self, k: &str, v: &T) -> Result<(), StorageError<u64>> {
-        let json = serde_json::to_string(v).map_err(storage_err)?;
-        let c = self
-            .conn
-            .lock()
-            .map_err(|_| storage_err("raft log mutex poisoned"))?;
-        c.execute(
-            "INSERT INTO raft_meta(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-            params![k, json],
-        )
-        .map_err(storage_err)?;
-        Ok(())
-    }
-
-    fn get_meta<T: DeserializeOwned>(&self, k: &str) -> Result<Option<T>, StorageError<u64>> {
-        let c = self
-            .conn
-            .lock()
-            .map_err(|_| storage_err("raft log mutex poisoned"))?;
-        let raw: Option<String> = c
-            .query_row("SELECT v FROM raft_meta WHERE k = ?1", params![k], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(storage_err)?;
-        match raw {
-            Some(s) => Ok(Some(serde_json::from_str(&s).map_err(storage_err)?)),
-            None => Ok(None),
-        }
-    }
-
-    pub fn read_entries_after(
-        &self,
-        after_idx_exclusive: u64,
-        up_to_inclusive: u64,
-    ) -> io::Result<Vec<Entry<SqlRaftTypes>>> {
-        if after_idx_exclusive >= up_to_inclusive {
-            return Ok(Vec::new());
-        }
-        let c = self
-            .conn
-            .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "raft log mutex poisoned"))?;
-        let mut stmt = c
-            .prepare(
-                "SELECT entry_json FROM raft_logs WHERE idx > ?1 AND idx <= ?2 ORDER BY idx ASC",
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        let rows = stmt
-            .query_map(
-                params![after_idx_exclusive as i64, up_to_inclusive as i64],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let s = r.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-            let entry: Entry<SqlRaftTypes> = serde_json::from_str(&s)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            out.push(entry);
-        }
-        Ok(out)
-    }
-
-    pub fn read_committed_sync(&self) -> io::Result<Option<LogId<u64>>> {
-        Ok(self
-            .get_meta::<Option<LogId<u64>>>("committed")
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
-            .flatten())
-    }
-}
-
-impl RaftLogReader<SqlRaftTypes> for DurableLogStore {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + Send>(
-        &mut self,
-        range: RB,
-    ) -> Result<Vec<Entry<SqlRaftTypes>>, StorageError<u64>> {
-        let start = match range.start_bound() {
-            Bound::Included(&x) => x,
-            Bound::Excluded(&x) => x.saturating_add(1),
-            Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(&x) => x,
-            Bound::Excluded(&x) => {
-                if x == 0 {
-                    return Ok(Vec::new());
-                }
-                x - 1
-            }
-            Bound::Unbounded => i64::MAX as u64,
-        }
-        .min(i64::MAX as u64);
-        if start > end {
-            return Ok(Vec::new());
-        }
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let c = this
-                .conn
-                .lock()
-                .map_err(|_| storage_err("raft log mutex poisoned"))?;
-            let mut stmt = c
-                .prepare("SELECT entry_json FROM raft_logs WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx ASC")
-                .map_err(storage_err)?;
-            let rows = stmt
-                .query_map(params![start as i64, end as i64], |r| r.get::<_, String>(0))
-                .map_err(storage_err)?;
-            let mut out = Vec::new();
-            for r in rows {
-                let s = r.map_err(storage_err)?;
-                out.push(serde_json::from_str(&s).map_err(storage_err)?);
-            }
-            Ok(out)
-        })
-        .await
-        .map_err(storage_err)?
-    }
-}
-
-impl RaftLogStorage<SqlRaftTypes> for DurableLogStore {
-    type LogReader = Self;
-
-    async fn get_log_state(&mut self) -> Result<LogState<SqlRaftTypes>, StorageError<u64>> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let purged: Option<LogId<u64>> = this.get_meta("purged")?;
-            let c = this
-                .conn
-                .lock()
-                .map_err(|_| storage_err("raft log mutex poisoned"))?;
-            let last_raw: Option<String> = c
-                .query_row(
-                    "SELECT entry_json FROM raft_logs ORDER BY idx DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(storage_err)?;
-            let last_log_id = match last_raw {
-                Some(s) => Some(
-                    serde_json::from_str::<Entry<SqlRaftTypes>>(&s)
-                        .map_err(storage_err)?
-                        .log_id,
-                ),
-                None => purged,
-            };
-            Ok(LogState {
-                last_purged_log_id: purged,
-                last_log_id,
-            })
-        })
-        .await
-        .map_err(storage_err)?
-    }
-
-    async fn get_log_reader(&mut self) -> Self::LogReader {
-        self.clone()
-    }
-
-    async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
-        let v = vote.clone();
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.set_meta("vote", &v))
-            .await
-            .map_err(storage_err)?
-    }
-
-    async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StorageError<u64>> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.get_meta("vote"))
-            .await
-            .map_err(storage_err)?
-    }
-
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<u64>>,
-    ) -> Result<(), StorageError<u64>> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.set_meta("committed", &committed))
-            .await
-            .map_err(storage_err)?
-    }
-
-    async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            Ok(this.get_meta::<Option<LogId<u64>>>("committed")?.flatten())
-        })
-        .await
-        .map_err(storage_err)?
-    }
-
-    async fn append<I>(
-        &mut self,
-        entries: I,
-        callback: LogFlushed<SqlRaftTypes>,
-    ) -> Result<(), StorageError<u64>>
-    where
-        I: IntoIterator<Item = Entry<SqlRaftTypes>> + Send,
-        I::IntoIter: Send,
-    {
-        let entries: Vec<_> = entries.into_iter().collect();
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            {
-                let mut c = this
-                    .conn
-                    .lock()
-                    .map_err(|_| storage_err("raft log mutex poisoned"))?;
-                let tx = c.transaction().map_err(storage_err)?;
-                for e in &entries {
-                    let json = serde_json::to_string(e).map_err(storage_err)?;
-                    tx.execute(
-                        "INSERT INTO raft_logs(idx, entry_json) VALUES(?1, ?2)
-                         ON CONFLICT(idx) DO UPDATE SET entry_json = excluded.entry_json",
-                        params![e.log_id.index as i64, json],
-                    )
-                    .map_err(storage_err)?;
-                }
-                tx.commit().map_err(storage_err)?;
-            }
-            callback.log_io_completed(Ok(()));
-            Ok(())
-        })
-        .await
-        .map_err(storage_err)?
-    }
-
-    async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let c = this
-                .conn
-                .lock()
-                .map_err(|_| storage_err("raft log mutex poisoned"))?;
-            c.execute(
-                "DELETE FROM raft_logs WHERE idx >= ?1",
-                params![log_id.index as i64],
-            )
-            .map_err(storage_err)?;
-            Ok(())
-        })
-        .await
-        .map_err(storage_err)?
-    }
-
-    async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut c = this
-                .conn
-                .lock()
-                .map_err(|_| storage_err("raft log mutex poisoned"))?;
-            let tx = c.transaction().map_err(storage_err)?;
-            tx.execute(
-                "DELETE FROM raft_logs WHERE idx <= ?1",
-                params![log_id.index as i64],
-            )
-            .map_err(storage_err)?;
-            tx.execute(
-                "INSERT INTO raft_meta(k, v) VALUES('purged', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                params![serde_json::to_string(&log_id).map_err(storage_err)?],
-            )
-            .map_err(storage_err)?;
-            tx.commit().map_err(storage_err)?;
-            Ok(())
-        })
-        .await
-        .map_err(storage_err)?
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GenerationPointer {
     pub active_generation: u64,
     pub updated_at: String,
+}
+
+/// Lock-free / `StdRwLock`-published snapshot of the active SQLite generation so readers never
+/// contend with the Raft writer `AsyncMutex` (`Pillar A3.2`).
+#[derive(Clone)]
+struct ActiveReadView {
+    generation: u64,
+    schema_epoch: u64,
+    db_path: PathBuf,
+    last_applied_index: Option<u64>,
+    quarantined: bool,
+}
+
+enum ReaderJob {
+    QueryJson {
+        view: Arc<ActiveReadView>,
+        validated_sql: String,
+        params: Vec<SqlParam>,
+        consistency: ReadConsistency,
+        reply: oneshot::Sender<Result<QueryResultSet, String>>,
+    },
+    QueryF1Binary {
+        req_seq: u32,
+        view: Arc<ActiveReadView>,
+        validated_sql: String,
+        params: Vec<SqlParam>,
+        reply: oneshot::Sender<Vec<u8>>,
+    },
+    DropConnections {
+        ack: oneshot::Sender<()>,
+    },
+    Shutdown,
+}
+
+/// Pinned warm OS reader threads (`Pillar A3.4`) — eliminates `tokio::task::spawn_blocking`
+/// scheduling overhead and keeps each reader's `16 MiB` SQLite page cache & `prepare_cached`
+/// bytecode warm on its dedicated connection.
+struct ReaderWorkerPool {
+    senders: Vec<mpsc::Sender<ReaderJob>>,
+    rr: AtomicUsize,
+}
+
+const PINNED_READER_COUNT: usize = 4;
+
+impl ReaderWorkerPool {
+    fn spawn(group_id: &str) -> io::Result<Self> {
+        let mut senders = Vec::with_capacity(PINNED_READER_COUNT);
+        for idx in 0..PINNED_READER_COUNT {
+            let (tx, rx) = mpsc::channel::<ReaderJob>();
+            let name = format!("msql-r-{}-{}", &group_id[..group_id.len().min(8)], idx);
+            std::thread::Builder::new()
+                .name(name)
+                .spawn(move || reader_worker_loop(rx))?;
+            senders.push(tx);
+        }
+        Ok(Self {
+            senders,
+            rr: AtomicUsize::new(0),
+        })
+    }
+
+    fn dispatch(&self, job: ReaderJob) -> Result<(), String> {
+        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        self.senders[idx]
+            .send(job)
+            .map_err(|_| "[ReaderPoolClosed] Reader worker thread exited".to_string())
+    }
+
+    async fn drop_open_connections(&self) {
+        let mut waiters = Vec::with_capacity(self.senders.len());
+        for tx in &self.senders {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx.send(ReaderJob::DropConnections { ack: ack_tx }).is_ok() {
+                waiters.push(ack_rx);
+            }
+        }
+        for w in waiters {
+            let _ = w.await;
+        }
+    }
+
+    fn shutdown(&self) {
+        for tx in &self.senders {
+            let _ = tx.send(ReaderJob::Shutdown);
+        }
+    }
+}
+
+fn open_warm_reader_conn(db_path: &Path) -> Result<Connection, String> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = Connection::open_with_flags(db_path, flags)
+        .map_err(|e| format!("[ReadOpenError] {}", e))?;
+    c.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    // Bounded 16 MiB cache per pinned reader (4 * 16 MiB = 64 MiB max per group)
+    let _ = c.execute_batch(
+        "PRAGMA cache_size = -16384;
+         PRAGMA temp_store = MEMORY;",
+    );
+    Ok(c)
+}
+
+fn reader_worker_loop(rx: mpsc::Receiver<ReaderJob>) {
+    let mut cached: Option<(u64, u64, PathBuf, Connection)> = None;
+
+    while let Ok(job) = rx.recv() {
+        match job {
+            ReaderJob::Shutdown => {
+                drop(cached.take());
+                break;
+            }
+            ReaderJob::DropConnections { ack } => {
+                cached = None;
+                let _ = ack.send(());
+            }
+            ReaderJob::QueryJson {
+                view,
+                validated_sql,
+                params,
+                consistency,
+                reply,
+            } => {
+                let res = (|| -> Result<QueryResultSet, String> {
+                    let need_reopen = match &cached {
+                        Some((g, ep, p, _)) => {
+                            *g != view.generation || *ep != view.schema_epoch || *p != view.db_path
+                        }
+                        None => true,
+                    };
+                    if need_reopen {
+                        let c = open_warm_reader_conn(&view.db_path)?;
+                        cached = Some((
+                            view.generation,
+                            view.schema_epoch,
+                            view.db_path.clone(),
+                            c,
+                        ));
+                    }
+                    let conn = &cached.as_ref().unwrap().3;
+
+                    let mut stmt = conn
+                        .prepare_cached(&validated_sql)
+                        .map_err(|e| format!("[QueryPrepareError] {}", e))?;
+                    let col_names: Vec<String> =
+                        stmt.column_names().map(|s| s.to_string()).collect();
+                    let col_count = col_names.len();
+                    let bound: Vec<RusqliteValue> = params.iter().map(|p| p.to_rusqlite()).collect();
+
+                    let mut rows_iter = stmt
+                        .query(params_from_iter(bound.iter()))
+                        .map_err(|e| format!("[QueryExecError] {}", e))?;
+                    let mut rows_out = Vec::new();
+                    while let Some(row) = rows_iter
+                        .next()
+                        .map_err(|e| format!("[RowFetchError] {}", e))?
+                    {
+                        let mut rvec = Vec::with_capacity(col_count);
+                        for idx in 0..col_count {
+                            let v: RusqliteValue = row
+                                .get(idx)
+                                .map_err(|e| format!("[CellDecodeError] {}", e))?;
+                            let jv = match v {
+                                RusqliteValue::Null => serde_json::Value::Null,
+                                RusqliteValue::Integer(i) => serde_json::json!(i),
+                                RusqliteValue::Real(f) => serde_json::json!(f),
+                                RusqliteValue::Text(s) => serde_json::Value::String(s),
+                                RusqliteValue::Blob(b) => {
+                                    serde_json::json!({ "$hex": hex::encode(b) })
+                                }
+                            };
+                            rvec.push(jv);
+                        }
+                        rows_out.push(rvec);
+                    }
+
+                    Ok(QueryResultSet {
+                        columns: col_names,
+                        rows: rows_out,
+                        consistency,
+                        last_applied_index: view.last_applied_index,
+                        generation: view.generation,
+                    })
+                })();
+                if res.is_err() {
+                    cached = None;
+                }
+                let _ = reply.send(res);
+            }
+            ReaderJob::QueryF1Binary {
+                req_seq,
+                view,
+                validated_sql,
+                params,
+                reply,
+            } => {
+                let frame = (|| -> Result<Vec<u8>, String> {
+                    let need_reopen = match &cached {
+                        Some((g, ep, p, _)) => {
+                            *g != view.generation || *ep != view.schema_epoch || *p != view.db_path
+                        }
+                        None => true,
+                    };
+                    if need_reopen {
+                        let c = open_warm_reader_conn(&view.db_path)?;
+                        cached = Some((
+                            view.generation,
+                            view.schema_epoch,
+                            view.db_path.clone(),
+                            c,
+                        ));
+                    }
+                    let conn = &cached.as_ref().unwrap().3;
+
+                    let mut stmt = conn
+                        .prepare_cached(&validated_sql)
+                        .map_err(|e| format!("[QueryPrepareError] {}", e))?;
+                    let col_count = stmt.column_count();
+
+                    let mut out = Vec::with_capacity(256);
+                    out.extend_from_slice(&0u32.to_le_bytes()); // frame_len placeholder
+                    out.extend_from_slice(&req_seq.to_le_bytes());
+                    out.push(STATUS_OK_QUERY);
+                    out.extend_from_slice(&view.generation.to_le_bytes());
+                    let applied_i64 = view.last_applied_index.map(|x| x as i64).unwrap_or(-1);
+                    out.extend_from_slice(&applied_i64.to_le_bytes());
+                    out.extend_from_slice(&(col_count as u16).to_le_bytes());
+                    for cname in stmt.column_names() {
+                        put_str16(&mut out, cname);
+                    }
+                    let row_count_pos = out.len();
+                    out.extend_from_slice(&0u32.to_le_bytes()); // row_count placeholder
+
+                    let bound: Vec<RusqliteValue> = params.iter().map(|p| p.to_rusqlite()).collect();
+                    let mut rows_iter = stmt
+                        .query(params_from_iter(bound.iter()))
+                        .map_err(|e| format!("[QueryExecError] {}", e))?;
+
+                    let mut row_count: u32 = 0;
+                    while let Some(row) = rows_iter
+                        .next()
+                        .map_err(|e| format!("[RowFetchError] {}", e))?
+                    {
+                        for idx in 0..col_count {
+                            let vref = row
+                                .get_ref(idx)
+                                .map_err(|e| format!("[CellDecodeError] {}", e))?;
+                            put_sqlite_value_ref(&mut out, vref);
+                        }
+                        row_count = row_count.saturating_add(1);
+                    }
+
+                    out[row_count_pos..row_count_pos + 4].copy_from_slice(&row_count.to_le_bytes());
+                    Ok(finalize_f1_frame(out))
+                })();
+
+                let bytes = match frame {
+                    Ok(b) => b,
+                    Err(e) => {
+                        cached = None;
+                        let code = extract_err_code(&e, "QueryError");
+                        encode_f1_error(req_seq, &code, &e)
+                    }
+                };
+                let _ = reply.send(bytes);
+            }
+        }
+    }
 }
 
 struct ActiveDbState {
@@ -506,8 +506,9 @@ struct ActiveDbState {
     latest_snapshot: Option<SnapshotManifest>,
 }
 
-/// Durable SQL State Machine with per-generation directories, atomic batch apply,
-/// differential `64 KiB` `BLAKE3` CAS snapshots, and quarantine self-healing.
+/// Durable SQL State Machine with `PRAGMA synchronous = NORMAL` (backed by the `fdatasync`ed
+/// `SegmentLogStore`), per-generation directories, `SuperBatch` applier, differential `64 KiB`
+/// `BLAKE3` CAS snapshots, and quarantine self-healing.
 pub struct SqlStateMachine {
     pub cluster_id: String,
     pub group_id: String,
@@ -516,10 +517,9 @@ pub struct SqlStateMachine {
     pub self_public_url: String,
     pub cluster_token: String,
     inner: AsyncMutex<ActiveDbState>,
+    read_view: StdRwLock<Arc<ActiveReadView>>,
+    readers: ReaderWorkerPool,
     peer_urls: Mutex<Vec<String>>,
-    /// Warm read-only WAL connections keyed by `(generation, schema_epoch)` so `SELECT`s
-    /// reuse SQLite's page cache and `prepare_cached` bytecode without writer contention.
-    reader_pool: Mutex<Vec<(u64, u64, Connection)>>,
 }
 
 impl SqlStateMachine {
@@ -567,6 +567,15 @@ impl SqlStateMachine {
             None
         };
 
+        let initial_view = Arc::new(ActiveReadView {
+            generation,
+            schema_epoch,
+            db_path: db_path.clone(),
+            last_applied_index: last_applied.map(|l| l.index),
+            quarantined: false,
+        });
+        let readers = ReaderWorkerPool::spawn(group_id)?;
+
         Ok(Arc::new(Self {
             cluster_id: cluster_id.to_string(),
             group_id: group_id.to_string(),
@@ -583,9 +592,100 @@ impl SqlStateMachine {
                 schema_epoch,
                 latest_snapshot,
             }),
+            read_view: StdRwLock::new(initial_view),
+            readers,
             peer_urls: Mutex::new(Vec::new()),
-            reader_pool: Mutex::new(Vec::new()),
         }))
+    }
+
+    fn publish_read_view(&self, g: &ActiveDbState) {
+        let next = Arc::new(ActiveReadView {
+            generation: g.generation,
+            schema_epoch: g.schema_epoch,
+            db_path: g.db_path.clone(),
+            last_applied_index: g.last_applied.map(|l| l.index),
+            quarantined: g.conn.is_none(),
+        });
+        if let Ok(mut w) = self.read_view.write() {
+            *w = next;
+        }
+    }
+
+    fn load_read_view(&self) -> Result<Arc<ActiveReadView>, String> {
+        let v = self
+            .read_view
+            .read()
+            .map_err(|_| "[ReadViewPoisoned]".to_string())?
+            .clone();
+        if v.quarantined {
+            return Err(
+                "[ReplicaQuarantined] Active database generation is quarantined pending heal"
+                    .to_string(),
+            );
+        }
+        Ok(v)
+    }
+
+    /// Startup reconciliation (`Astra` + `Muse` `P <= S <= A <= C <= D`): replays committed
+    /// Raft log entries `A + 1 ..= C` if `state.db` (`synchronous = NORMAL`) rolled back
+    /// un-checkpointed page-cache frames across a physical power loss.
+    pub fn reconcile_committed_suffix_sync(
+        &self,
+        log_store: &SegmentLogStore,
+        bootstrap_solo: bool,
+    ) -> io::Result<usize> {
+        let mut g = self.inner.blocking_lock();
+        let applied_idx = g.last_applied.map(|l| l.index).unwrap_or(0);
+        let is_solo_membership = {
+            let vcount = g.membership.voter_ids().count();
+            let ncount = g.membership.nodes().count();
+            (vcount == 0 && bootstrap_solo) || (vcount == 1 && ncount == 1)
+        };
+
+        let target_idx = if let Some(c) = log_store.read_committed_sync()? {
+            c.index
+        } else if is_solo_membership {
+            log_store.max_durable_log_id().map(|l| l.index).unwrap_or(0)
+        } else {
+            0
+        };
+
+        if target_idx <= applied_idx {
+            return Ok(0);
+        }
+
+        let suffix = log_store.read_entries_after(applied_idx, target_idx)?;
+        if suffix.is_empty() {
+            return Ok(0);
+        }
+
+        let generation = g.generation;
+        let mut applied = g.last_applied;
+        let mut membership = g.membership.clone();
+        let mut schema_epoch = g.schema_epoch;
+        let conn = g.conn.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "cannot reconcile quarantined DB")
+        })?;
+
+        apply_entries_to_conn(
+            conn,
+            &suffix,
+            &mut applied,
+            &mut membership,
+            &mut schema_epoch,
+            generation,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+        g.last_applied = applied;
+        g.membership = membership;
+        g.schema_epoch = schema_epoch;
+        self.publish_read_view(&g);
+        Ok(suffix.len())
+    }
+
+    pub fn shutdown_readers(&self) {
+        self.readers.shutdown();
     }
 
     pub fn register_peer_url(&self, url: &str) {
@@ -604,9 +704,11 @@ impl SqlStateMachine {
         self.peer_urls.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub async fn active_generation_and_applied(&self) -> (u64, Option<LogId<u64>>) {
-        let g = self.inner.lock().await;
-        (g.generation, g.last_applied)
+    pub fn active_generation_and_applied_fast(&self) -> (u64, Option<u64>) {
+        if let Ok(v) = self.read_view.read() {
+            return (v.generation, v.last_applied_index);
+        }
+        (1, None)
     }
 
     pub async fn latest_snapshot_manifest(&self) -> Option<SnapshotManifest> {
@@ -614,8 +716,6 @@ impl SqlStateMachine {
         g.latest_snapshot.clone()
     }
 
-    /// Executes a read-only `SELECT` / `EXPLAIN` query against a pooled warm WAL reader connection
-    /// so readers reuse SQLite's 64 MiB page cache and `prepare_cached` bytecode without writer contention.
     pub async fn execute_read_query(
         self: &Arc<Self>,
         sql: &str,
@@ -624,107 +724,50 @@ impl SqlStateMachine {
         consistency: ReadConsistency,
     ) -> Result<QueryResultSet, String> {
         let validated_sql = validate_read_only_sql(sql, dialect).map_err(|e| e.to_string())?;
-        let (db_path, generation, schema_epoch, last_applied_index) = {
-            let g = self.inner.lock().await;
-            if g.conn.is_none() {
-                return Err(
-                    "[ReplicaQuarantined] Active database generation is quarantined pending heal"
-                        .to_string(),
-                );
-            }
-            (
-                g.db_path.clone(),
-                g.generation,
-                g.schema_epoch,
-                g.last_applied.map(|l| l.index),
-            )
+        let view = self.load_read_view()?;
+        let (tx, rx) = oneshot::channel();
+        self.readers.dispatch(ReaderJob::QueryJson {
+            view,
+            validated_sql,
+            params,
+            consistency,
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "[ReaderWorkerDropped] Reader dropped response channel".to_string())?
+    }
+
+    pub async fn execute_read_f1_binary(
+        self: &Arc<Self>,
+        req_seq: u32,
+        sql: &str,
+        params: Vec<SqlParam>,
+        dialect: SqlDialectProfile,
+    ) -> Vec<u8> {
+        let validated_sql = match validate_read_only_sql(sql, dialect) {
+            Ok(s) => s,
+            Err(e) => return encode_f1_error(req_seq, e.code, &e.message),
         };
-
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut pooled_conn = None;
-            if let Ok(mut pool) = this.reader_pool.lock() {
-                while let Some((g_id, s_ep, c)) = pool.pop() {
-                    if g_id == generation && s_ep == schema_epoch {
-                        pooled_conn = Some(c);
-                        break;
-                    }
-                }
+        let view = match self.load_read_view() {
+            Ok(v) => v,
+            Err(e) => {
+                let code = extract_err_code(&e, "ReplicaQuarantined");
+                return encode_f1_error(req_seq, &code, &e);
             }
-
-            let conn = match pooled_conn {
-                Some(c) => c,
-                None => {
-                    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-                    let c = Connection::open_with_flags(&db_path, flags)
-                        .map_err(|e| format!("[ReadOpenError] {}", e))?;
-                    c.busy_timeout(Duration::from_secs(5))
-                        .map_err(|e| e.to_string())?;
-                    let _ = c.execute_batch(
-                        "PRAGMA cache_size = -65536;
-                         PRAGMA temp_store = MEMORY;",
-                    );
-                    c
-                }
-            };
-
-            let query_res = (|| -> Result<QueryResultSet, String> {
-                let mut stmt = conn
-                    .prepare_cached(&validated_sql)
-                    .map_err(|e| format!("[QueryPrepareError] {}", e))?;
-                let col_names: Vec<String> =
-                    stmt.column_names().map(|s| s.to_string()).collect();
-                let col_count = col_names.len();
-                let bound: Vec<RusqliteValue> = params.iter().map(|p| p.to_rusqlite()).collect();
-
-                let mut rows_iter = stmt
-                    .query(params_from_iter(bound.iter()))
-                    .map_err(|e| format!("[QueryExecError] {}", e))?;
-                let mut rows_out = Vec::new();
-                while let Some(row) = rows_iter
-                    .next()
-                    .map_err(|e| format!("[RowFetchError] {}", e))?
-                {
-                    let mut rvec = Vec::with_capacity(col_count);
-                    for idx in 0..col_count {
-                        let v: RusqliteValue =
-                            row.get(idx).map_err(|e| format!("[CellDecodeError] {}", e))?;
-                        let jv = match v {
-                            RusqliteValue::Null => serde_json::Value::Null,
-                            RusqliteValue::Integer(i) => serde_json::json!(i),
-                            RusqliteValue::Real(f) => serde_json::json!(f),
-                            RusqliteValue::Text(s) => serde_json::Value::String(s),
-                            RusqliteValue::Blob(b) => {
-                                serde_json::json!({ "$hex": hex::encode(b) })
-                            }
-                        };
-                        rvec.push(jv);
-                    }
-                    rows_out.push(rvec);
-                }
-
-                Ok(QueryResultSet {
-                    columns: col_names,
-                    rows: rows_out,
-                    consistency,
-                    last_applied_index,
-                    generation,
-                })
-            })();
-
-            if query_res.is_ok() {
-                if let Ok(mut pool) = this.reader_pool.lock() {
-                    if pool.len() < 16 {
-                        pool.push((generation, schema_epoch, conn));
-                    }
-                }
-            }
-
-            query_res
+        };
+        let (tx, rx) = oneshot::channel();
+        if let Err(e) = self.readers.dispatch(ReaderJob::QueryF1Binary {
+            req_seq,
+            view,
+            validated_sql,
+            params,
+            reply: tx,
+        }) {
+            return encode_f1_error(req_seq, "ReaderPoolClosed", &e);
+        }
+        rx.await.unwrap_or_else(|_| {
+            encode_f1_error(req_seq, "ReaderWorkerDropped", "Reader worker dropped")
         })
-        .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Captures and persists a `64 KiB` `BLAKE3` CAS snapshot of the current generation.
@@ -771,11 +814,10 @@ impl SqlStateMachine {
 
     /// Verifies active SQLite B-tree integrity (`PRAGMA integrity_check`). If corruption or
     /// disk bit-rot is detected, quarantines the broken generation, reconstructs `gen-(N+1)`
-    /// from the latest `BLAKE3`-verified CAS snapshot (hydrating any corrupted chunks from peers),
-    /// replays the durable Raft log suffix, verifies `integrity_check`, and swaps online!
+    /// from the latest `BLAKE3`-verified CAS snapshot + durable Raft log suffix, and swaps online!
     pub async fn verify_and_heal(
         self: &Arc<Self>,
-        log_store: &DurableLogStore,
+        log_store: &SegmentLogStore,
     ) -> io::Result<HealReport> {
         let (is_healthy, old_gen, db_path_now, cached_snap) = {
             let g = self.inner.lock().await;
@@ -790,7 +832,7 @@ impl SqlStateMachine {
 
         if is_healthy {
             return Ok(HealReport {
-                group_id: this_group(&self.group_id),
+                group_id: self.group_id.clone(),
                 healthy_before: true,
                 healed: false,
                 old_generation: old_gen,
@@ -802,7 +844,6 @@ impl SqlStateMachine {
             });
         }
 
-        // 1. Obtain a verified SnapshotManifest (local or fetched from healthy peers)
         let peer_urls = self.known_peer_urls();
         let manifest = match cached_snap {
             Some(m) if m.verify_envelope().is_ok() => m,
@@ -810,22 +851,20 @@ impl SqlStateMachine {
                 .await?,
         };
 
-        // 2. Hydrate any missing or bit-rotted 64 KiB CAS chunks from peers
         let fetched_chunks = self
             .cas_store
             .hydrate_missing_chunks(&manifest, &peer_urls, &self.cluster_token)
             .await?;
 
-        // 3. Quarantine broken generation, materialize gen-(old+1), and replay Raft log suffix
+        // Close pinned reader connections BEFORE moving the broken generation directory
+        self.readers.drop_open_connections().await;
+
         let this = self.clone();
         let log_store = log_store.clone();
         tokio::task::spawn_blocking(move || {
             let mut g = this.inner.blocking_lock();
-            // Drop open SQLite file descriptors BEFORE renaming directory
             g.conn = None;
-            if let Ok(mut rp) = this.reader_pool.lock() {
-                rp.clear();
-            }
+            this.publish_read_view(&g);
 
             let old_gen_dir = db_path_now
                 .parent()
@@ -858,7 +897,9 @@ impl SqlStateMachine {
             let mut new_conn = open_and_init_state_db(&new_db_path)?;
 
             let snap_idx = manifest.last_applied.map(|l| l.index).unwrap_or(0);
-            let committed_opt = log_store.read_committed_sync()?;
+            let committed_opt = log_store
+                .read_committed_sync()?
+                .or_else(|| log_store.max_durable_log_id());
             let target_idx = committed_opt
                 .map(|l| l.index)
                 .unwrap_or(snap_idx)
@@ -903,6 +944,7 @@ impl SqlStateMachine {
             g.membership = membership;
             g.schema_epoch = schema_epoch;
             g.latest_snapshot = Some(manifest);
+            this.publish_read_view(&g);
 
             Ok(HealReport {
                 group_id: this.group_id.clone(),
@@ -914,18 +956,14 @@ impl SqlStateMachine {
                 chunks_fetched_from_peers: fetched_chunks,
                 raft_entries_replayed: replayed_count,
                 detail: format!(
-                    "Quarantined gen-{}, restored verified CAS snapshot + replayed {} Raft log entries into gen-{}",
-                    prev_gen, replayed_count, new_gen
+                    "Quarantined gen-{} and reconstructed verified gen-{} from CAS + {} Raft log entries",
+                    prev_gen, new_gen, replayed_count
                 ),
             })
         })
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
     }
-}
-
-fn this_group(s: &str) -> String {
-    s.to_string()
 }
 
 fn check_sqlite_file_integrity(path: &Path) -> bool {
@@ -937,14 +975,8 @@ fn check_sqlite_file_integrity(path: &Path) -> bool {
     let Ok(conn) = Connection::open_with_flags(path, flags) else {
         return false;
     };
-    let Ok(res) = conn.query_row::<String, _, _>("PRAGMA integrity_check", [], |r| r.get(0)) else {
-        return false;
-    };
-    if !res.eq_ignore_ascii_case("ok") {
-        return false;
-    }
-    conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM _meshsql_meta", [], |r| r.get(0))
-        .is_ok()
+    let res: Result<String, _> = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0));
+    matches!(res, Ok(s) if s.eq_ignore_ascii_case("ok"))
 }
 
 async fn fetch_peer_snapshot_manifest(
@@ -956,8 +988,13 @@ async fn fetch_peer_snapshot_manifest(
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    for base in peer_urls {
-        let url = format!("{}/v1/groups/{}/latest-snapshot", base, group_id);
+
+    for peer in peer_urls {
+        let url = format!(
+            "{}/v1/groups/{}/latest-snapshot",
+            peer.trim_end_matches('/'),
+            group_id
+        );
         if let Ok(resp) = client
             .get(&url)
             .header("x-meshsql-token", cluster_token)
@@ -965,9 +1002,9 @@ async fn fetch_peer_snapshot_manifest(
             .await
         {
             if resp.status().is_success() {
-                if let Ok(m) = resp.json::<SnapshotManifest>().await {
-                    if m.verify_envelope().is_ok() {
-                        return Ok(m);
+                if let Ok(manifest) = resp.json::<SnapshotManifest>().await {
+                    if manifest.verify_envelope().is_ok() {
+                        return Ok(manifest);
                     }
                 }
             }
@@ -981,13 +1018,19 @@ async fn fetch_peer_snapshot_manifest(
 
 fn open_and_init_state_db(path: &Path) -> io::Result<Connection> {
     let conn = Connection::open(path).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    // Pillar A1: `PRAGMA synchronous = NORMAL` in WAL mode never corrupts across power loss,
+    // and any un-checkpointed tail frames lost on physical power pull are deterministically
+    // replayed from the `fdatasync`ed `SegmentLogStore` at startup (`RPO = 0`).
+    // `PRAGMA defer_foreign_keys = OFF` prevents cross-savepoint FK leakage inside `SuperBatch`.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = FULL;
+         PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
+         PRAGMA defer_foreign_keys = OFF;
          PRAGMA busy_timeout = 5000;
-         PRAGMA cache_size = -65536;
+         PRAGMA cache_size = -32768;
          PRAGMA temp_store = MEMORY;
+         PRAGMA wal_autocheckpoint = 4000;
          CREATE TABLE IF NOT EXISTS _meshsql_meta (
              k TEXT PRIMARY KEY,
              v TEXT NOT NULL
@@ -1064,8 +1107,8 @@ fn is_fatal_storage_error(err: &rusqlite::Error) -> bool {
     )
 }
 
-/// Applies an ordered batch of committed Raft entries inside ONE outer SQLite transaction,
-/// committing `{user SQL mutations + _meshsql_dedup + _meshsql_meta(last_applied)}` atomically.
+/// Applies an ordered batch of committed Raft entries (each carrying a `RaftWriteBatch` of `1..N`
+/// independent client transactions) inside ONE outer SQLite transaction.
 fn apply_entries_to_conn(
     conn: &mut Connection,
     entries: &[Entry<SqlRaftTypes>],
@@ -1073,157 +1116,148 @@ fn apply_entries_to_conn(
     membership_out: &mut StoredMembership<u64, BasicNode>,
     schema_epoch_out: &mut u64,
     generation: u64,
-) -> Result<Vec<TxApplyResult>, StorageError<u64>> {
+) -> Result<Vec<Vec<TxApplyResult>>, StorageError<u64>> {
     let tx = conn.transaction().map_err(storage_err)?;
     let mut results = Vec::with_capacity(entries.len());
 
     for (batch_pos, entry) in entries.iter().enumerate() {
         let log_idx = entry.log_id.index;
-        let res = match &entry.payload {
-            EntryPayload::Blank => TxApplyResult {
-                ok: true,
-                deduplicated: false,
-                rows_affected_per_stmt: Vec::new(),
-                total_rows_affected: 0,
-                last_insert_rowid: 0,
-                applied_log_index: log_idx,
-                error_code: None,
-                error_message: None,
-            },
+        let entry_res: Vec<TxApplyResult> = match &entry.payload {
+            EntryPayload::Blank => Vec::new(),
             EntryPayload::Membership(m) => {
                 *membership_out = StoredMembership::new(Some(entry.log_id), m.clone());
-                TxApplyResult {
-                    ok: true,
-                    deduplicated: false,
-                    rows_affected_per_stmt: Vec::new(),
-                    total_rows_affected: 0,
-                    last_insert_rowid: 0,
-                    applied_log_index: log_idx,
-                    error_code: None,
-                    error_message: None,
-                }
+                Vec::new()
             }
-            EntryPayload::Normal(cmd) => {
-                // 1. Check idempotency cache for `(client_id, request_id)`
-                let cached: Option<String> = tx
-                    .query_row(
-                        "SELECT result_json FROM _meshsql_dedup WHERE client_id = ?1 AND request_id = ?2",
-                        params![cmd.client_id, cmd.request_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(storage_err)?;
-
-                if let Some(json) = cached {
-                    let mut prev: TxApplyResult =
-                        serde_json::from_str(&json).map_err(storage_err)?;
-                    prev.deduplicated = true;
-                    prev
-                } else {
-                    // 2. Isolate statement execution inside a SAVEPOINT so deterministic SQL
-                    // constraint errors roll back cleanly without aborting sibling batch entries.
-                    let sp_name = format!("sp_apply_{}", batch_pos);
-                    tx.execute_batch(&format!("SAVEPOINT {};", sp_name))
-                        .map_err(storage_err)?;
-
-                    let mut per_stmt = Vec::with_capacity(cmd.statements.len());
-                    let mut total_rows = 0usize;
-                    let mut bumped_schema = false;
-                    let mut exec_err: Option<rusqlite::Error> = None;
-
-                    for st in &cmd.statements {
-                        let upper = st.sql.trim_start().to_ascii_uppercase();
-                        let is_ddl = upper.starts_with("CREATE ")
-                            || upper.starts_with("ALTER ")
-                            || upper.starts_with("DROP ");
-                        if is_ddl {
-                            bumped_schema = true;
-                        }
-                        let bound: Vec<RusqliteValue> =
-                            st.params.iter().map(|p| p.to_rusqlite()).collect();
-                        let exec_res = if is_ddl {
-                            tx.execute(&st.sql, params_from_iter(bound.iter()))
-                        } else {
-                            tx.prepare_cached(&st.sql)
-                                .and_then(|mut s| s.execute(params_from_iter(bound.iter())))
-                        };
-                        match exec_res {
-                            Ok(changed) => {
-                                per_stmt.push(changed);
-                                total_rows = total_rows.saturating_add(changed);
-                            }
-                            Err(e) => {
-                                exec_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-
-                    let outcome = if let Some(err) = exec_err {
-                        if is_fatal_storage_error(&err) {
-                            return Err(storage_err(format!("fatal SQLite storage error: {}", err)));
-                        }
-                        tx.execute_batch(&format!(
-                            "ROLLBACK TO SAVEPOINT {0}; RELEASE SAVEPOINT {0};",
-                            sp_name
-                        ))
-                        .map_err(storage_err)?;
-                        TxApplyResult {
-                            ok: false,
-                            deduplicated: false,
-                            rows_affected_per_stmt: Vec::new(),
-                            total_rows_affected: 0,
-                            last_insert_rowid: 0,
-                            applied_log_index: log_idx,
-                            error_code: Some("SqlConstraintOrExecutionError".to_string()),
-                            error_message: Some(err.to_string()),
-                        }
+            EntryPayload::Normal(batch) => {
+                let mut sub_results = Vec::with_capacity(batch.commands.len());
+                for (sub_idx, cmd) in batch.commands.iter().enumerate() {
+                    let cached: Option<String> = if !cmd.client_id.is_empty()
+                        && !cmd.request_id.is_empty()
+                    {
+                        tx.prepare_cached(
+                            "SELECT result_json FROM _meshsql_dedup WHERE client_id = ?1 AND request_id = ?2",
+                        )
+                        .and_then(|mut s| {
+                            s.query_row(params![cmd.client_id, cmd.request_id], |r| r.get(0))
+                                .optional()
+                        })
+                        .map_err(storage_err)?
                     } else {
-                        tx.execute_batch(&format!("RELEASE SAVEPOINT {};", sp_name))
-                            .map_err(storage_err)?;
-                        if bumped_schema {
-                            *schema_epoch_out = schema_epoch_out.saturating_add(1);
-                        }
-                        TxApplyResult {
-                            ok: true,
-                            deduplicated: false,
-                            rows_affected_per_stmt: per_stmt,
-                            total_rows_affected: total_rows,
-                            last_insert_rowid: tx.last_insert_rowid(),
-                            applied_log_index: log_idx,
-                            error_code: None,
-                            error_message: None,
-                        }
+                        None
                     };
 
-                    if !cmd.client_id.is_empty() && !cmd.request_id.is_empty() {
-                        let res_json = serde_json::to_string(&outcome).map_err(storage_err)?;
-                        tx.execute(
-                            "INSERT INTO _meshsql_dedup(client_id, request_id, log_index, result_json)
-                             VALUES(?1, ?2, ?3, ?4)
-                             ON CONFLICT(client_id, request_id) DO UPDATE SET result_json = excluded.result_json",
-                            params![cmd.client_id, cmd.request_id, log_idx as i64, res_json],
-                        )
-                        .map_err(storage_err)?;
-                        // Bounded retention of last 10,000 log indices of dedup entries
-                        if log_idx > 10_000 && log_idx % 256 == 0 {
-                            let cutoff = (log_idx - 10_000) as i64;
-                            let _ = tx.execute(
-                                "DELETE FROM _meshsql_dedup WHERE log_index < ?1",
-                                params![cutoff],
-                            );
+                    let sub_outcome = if let Some(json) = cached {
+                        let mut prev: TxApplyResult =
+                            serde_json::from_str(&json).map_err(storage_err)?;
+                        prev.deduplicated = true;
+                        prev
+                    } else {
+                        let sp_name = format!("sp_{}_{}", batch_pos, sub_idx);
+                        tx.execute_batch(&format!("SAVEPOINT {};", sp_name))
+                            .map_err(storage_err)?;
+
+                        let mut per_stmt = Vec::with_capacity(cmd.statements.len());
+                        let mut total_rows = 0usize;
+                        let mut bumped_schema = false;
+                        let mut exec_err: Option<rusqlite::Error> = None;
+
+                        for st in &cmd.statements {
+                            let b = st.sql.trim_start().as_bytes();
+                            let is_ddl = (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"CREATE "))
+                                || (b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"ALTER "))
+                                || (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"DROP "));
+                            if is_ddl {
+                                bumped_schema = true;
+                            }
+                            let bound: Vec<RusqliteValue> =
+                                st.params.iter().map(|p| p.to_rusqlite()).collect();
+                            let exec_res = if is_ddl {
+                                tx.execute(&st.sql, params_from_iter(bound.iter()))
+                            } else {
+                                tx.prepare_cached(&st.sql)
+                                    .and_then(|mut s| s.execute(params_from_iter(bound.iter())))
+                            };
+                            match exec_res {
+                                Ok(changed) => {
+                                    per_stmt.push(changed);
+                                    total_rows = total_rows.saturating_add(changed);
+                                }
+                                Err(e) => {
+                                    exec_err = Some(e);
+                                    break;
+                                }
+                            }
                         }
-                    }
-                    outcome
+
+                        let outcome = if let Some(err) = exec_err {
+                            if is_fatal_storage_error(&err) {
+                                return Err(storage_err(format!(
+                                    "fatal SQLite storage error: {}",
+                                    err
+                                )));
+                            }
+                            tx.execute_batch(&format!(
+                                "ROLLBACK TO SAVEPOINT {0}; RELEASE SAVEPOINT {0};",
+                                sp_name
+                            ))
+                            .map_err(storage_err)?;
+                            TxApplyResult {
+                                ok: false,
+                                deduplicated: false,
+                                rows_affected_per_stmt: Vec::new(),
+                                total_rows_affected: 0,
+                                last_insert_rowid: 0,
+                                applied_log_index: log_idx,
+                                error_code: Some("SqlConstraintOrExecutionError".to_string()),
+                                error_message: Some(err.to_string()),
+                            }
+                        } else {
+                            tx.execute_batch(&format!("RELEASE SAVEPOINT {};", sp_name))
+                                .map_err(storage_err)?;
+                            if bumped_schema {
+                                *schema_epoch_out = schema_epoch_out.saturating_add(1);
+                            }
+                            TxApplyResult {
+                                ok: true,
+                                deduplicated: false,
+                                rows_affected_per_stmt: per_stmt,
+                                total_rows_affected: total_rows,
+                                last_insert_rowid: tx.last_insert_rowid(),
+                                applied_log_index: log_idx,
+                                error_code: None,
+                                error_message: None,
+                            }
+                        };
+
+                        if !cmd.client_id.is_empty() && !cmd.request_id.is_empty() {
+                            let res_json = serde_json::to_string(&outcome).map_err(storage_err)?;
+                            tx.prepare_cached(
+                                "INSERT INTO _meshsql_dedup(client_id, request_id, log_index, result_json)
+                                 VALUES(?1, ?2, ?3, ?4)
+                                 ON CONFLICT(client_id, request_id) DO UPDATE SET result_json = excluded.result_json",
+                            )
+                            .and_then(|mut s| {
+                                s.execute(params![
+                                    cmd.client_id,
+                                    cmd.request_id,
+                                    log_idx as i64,
+                                    res_json
+                                ])
+                            })
+                            .map_err(storage_err)?;
+                        }
+                        outcome
+                    };
+                    sub_results.push(sub_outcome);
                 }
+                sub_results
             }
         };
 
         *applied_out = Some(entry.log_id);
-        results.push(res);
+        results.push(entry_res);
     }
 
-    // Persist `last_applied`, `membership`, `schema_epoch`, and `generation` inside the SAME commit
     let applied_json = serde_json::to_string(applied_out).map_err(storage_err)?;
     let memb_json = serde_json::to_string(membership_out).map_err(storage_err)?;
     for (k, v) in [
@@ -1232,10 +1266,10 @@ fn apply_entries_to_conn(
         ("schema_epoch", schema_epoch_out.to_string()),
         ("generation", generation.to_string()),
     ] {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO _meshsql_meta(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-            params![k, v],
         )
+        .and_then(|mut s| s.execute(params![k, v]))
         .map_err(storage_err)?;
     }
 
@@ -1253,7 +1287,7 @@ impl RaftStateMachine<SqlRaftTypes> for Arc<SqlStateMachine> {
         Ok((g.last_applied, g.membership.clone()))
     }
 
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<TxApplyResult>, StorageError<u64>>
+    async fn apply<I>(&mut self, entries: I) -> Result<Vec<Vec<TxApplyResult>>, StorageError<u64>>
     where
         I: IntoIterator<Item = Entry<SqlRaftTypes>> + Send,
         I::IntoIter: Send,
@@ -1285,6 +1319,7 @@ impl RaftStateMachine<SqlRaftTypes> for Arc<SqlStateMachine> {
             g.last_applied = applied;
             g.membership = membership;
             g.schema_epoch = schema_epoch;
+            this.publish_read_view(&g);
             Ok(out)
         })
         .await
@@ -1315,21 +1350,20 @@ impl RaftStateMachine<SqlRaftTypes> for Arc<SqlStateMachine> {
             ));
         }
 
-        // Differential hydration: fetch ONLY missing 64 KiB BLAKE3 chunks from CAS peers!
         let peer_urls = self.known_peer_urls();
         self.cas_store
             .hydrate_missing_chunks(&manifest, &peer_urls, &self.cluster_token)
             .await
             .map_err(storage_err)?;
 
+        self.readers.drop_open_connections().await;
+
         let this = self.clone();
         let meta_membership = meta.last_membership.clone();
         tokio::task::spawn_blocking(move || {
             let mut g = this.inner.blocking_lock();
             g.conn = None;
-            if let Ok(mut rp) = this.reader_pool.lock() {
-                rp.clear();
-            }
+            this.publish_read_view(&g);
 
             let new_gen = g.generation + 1;
             let new_gen_dir = this
@@ -1342,8 +1376,8 @@ impl RaftStateMachine<SqlRaftTypes> for Arc<SqlStateMachine> {
                 .map_err(storage_err)?;
             let new_conn = open_and_init_state_db(&new_db_path).map_err(storage_err)?;
 
-            // Ensure _meshsql_meta inside the materialized DB matches snapshot metadata
-            let applied_json = serde_json::to_string(&manifest.last_applied).map_err(storage_err)?;
+            let applied_json =
+                serde_json::to_string(&manifest.last_applied).map_err(storage_err)?;
             let memb_json = serde_json::to_string(&meta_membership).map_err(storage_err)?;
             new_conn
                 .execute(
@@ -1377,6 +1411,7 @@ impl RaftStateMachine<SqlRaftTypes> for Arc<SqlStateMachine> {
             g.membership = meta_membership;
             g.schema_epoch = manifest.schema_epoch;
             g.latest_snapshot = Some(manifest);
+            this.publish_read_view(&g);
             Ok(())
         })
         .await
@@ -1429,11 +1464,11 @@ pub struct HttpRaftNetworkFactory {
 }
 
 pub struct HttpRaftPeer {
-    pub target: u64,
-    pub node: BasicNode,
-    pub group_id: String,
-    pub cluster_token: String,
-    pub client: reqwest::Client,
+    target: u64,
+    node: BasicNode,
+    group_id: String,
+    cluster_token: String,
+    client: reqwest::Client,
 }
 
 impl RaftNetworkFactory<SqlRaftTypes> for HttpRaftNetworkFactory {
@@ -1531,6 +1566,125 @@ impl RaftNetwork<SqlRaftTypes> for HttpRaftPeer {
     }
 }
 
+/// Pending write awaiting group-commit coalescing (`Pillar A2`).
+struct PendingWrite {
+    cmd: TransactionCommand,
+    approx_bytes: usize,
+    reply: oneshot::Sender<Result<TxApplyResult, RaftError<u64, openraft::error::ClientWriteError<u64, BasicNode>>>>,
+}
+
+/// Work-conserving Adaptive Group-Commit Write Coalescer (`Pillar A2`):
+/// - Zero artificial delay (`0 µs` timer sleep) when queue depth is 1 (`W2` solo sequential fast-path).
+/// - Sweeps up to `128` concurrent transactions arriving while the previous `fdatasync` is in flight
+///   into ONE `RaftWriteBatch` (`1 fdatasync` + `1` outer SQLite WAL transaction).
+struct WriteCoalescer {
+    queue: Mutex<VecDeque<PendingWrite>>,
+    notify: Notify,
+}
+
+const MAX_BATCH_COMMANDS: usize = 128;
+const MAX_BATCH_BYTES: usize = 512 * 1024;
+const MAX_COALESCER_QUEUE: usize = 4096;
+
+impl WriteCoalescer {
+    fn spawn(raft: SqlRaft) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
+        let this = Arc::new(Self {
+            queue: Mutex::new(VecDeque::with_capacity(64)),
+            notify: Notify::new(),
+        });
+        let worker_ref = this.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                worker_ref.notify.notified().await;
+                // Yield once to collect sibling tasks woken in the same Tokio poll cycle (`< 1 µs`)
+                tokio::task::yield_now().await;
+
+                loop {
+                    let qlen = worker_ref.queue.lock().map(|q| q.len()).unwrap_or(0);
+                    if qlen == 0 {
+                        break;
+                    }
+                    // If concurrency is already present (`2..16`), briefly gather stragglers (`80 µs`);
+                    // if `qlen == 1` (`W2` sequential), dispatch immediately with ZERO sleep!
+                    if (2..16).contains(&qlen) {
+                        tokio::time::sleep(Duration::from_micros(80)).await;
+                    }
+
+                    let (commands, waiters) = {
+                        let mut q = match worker_ref.queue.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        let mut cmds = Vec::with_capacity(q.len().min(MAX_BATCH_COMMANDS));
+                        let mut wtrs = Vec::with_capacity(q.len().min(MAX_BATCH_COMMANDS));
+                        let mut bytes_acc = 0usize;
+
+                        while let Some(front) = q.front() {
+                            if !cmds.is_empty()
+                                && (cmds.len() >= MAX_BATCH_COMMANDS
+                                    || bytes_acc + front.approx_bytes > MAX_BATCH_BYTES)
+                            {
+                                break;
+                            }
+                            let item = q.pop_front().unwrap();
+                            bytes_acc += item.approx_bytes;
+                            cmds.push(item.cmd);
+                            wtrs.push(item.reply);
+                        }
+                        (cmds, wtrs)
+                    };
+
+                    if commands.is_empty() {
+                        break;
+                    }
+
+                    match raft.client_write(RaftWriteBatch { commands }).await {
+                        Ok(resp) => {
+                            let mut iter = resp.data.into_iter();
+                            for w in waiters {
+                                if let Some(r) = iter.next() {
+                                    let _ = w.send(Ok(r));
+                                }
+                            }
+                        }
+                        Err(raft_err) => {
+                            for w in waiters {
+                                let _ = w.send(Err(raft_err.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (this, handle)
+    }
+
+    async fn submit(
+        &self,
+        cmd: TransactionCommand,
+    ) -> Result<
+        TxApplyResult,
+        RaftError<u64, openraft::error::ClientWriteError<u64, BasicNode>>,
+    > {
+        let approx_bytes: usize = cmd.statements.iter().map(|s| s.sql.len() + 32).sum::<usize>() + 64;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut q = self.queue.lock().unwrap();
+            if q.len() >= MAX_COALESCER_QUEUE {
+                return Err(RaftError::Fatal(openraft::error::Fatal::Stopped));
+            }
+            q.push_back(PendingWrite {
+                cmd,
+                approx_bytes,
+                reply: tx,
+            });
+        }
+        self.notify.notify_one();
+        rx.await
+            .unwrap_or(Err(RaftError::Fatal(openraft::error::Fatal::Stopped)))
+    }
+}
+
 /// Complete autonomous Raft-replicated SQLite group (`1 Group = 1 Transactional Domain`).
 pub struct SqlRaftGroup {
     pub cluster_id: String,
@@ -1538,8 +1692,11 @@ pub struct SqlRaftGroup {
     pub node_id: u64,
     pub self_url: String,
     pub raft: SqlRaft,
-    pub log_store: DurableLogStore,
+    pub log_store: SegmentLogStore,
     pub state_machine: Arc<SqlStateMachine>,
+    forward_client: reqwest::Client,
+    coalescer: Arc<WriteCoalescer>,
+    coalescer_handle: tokio::task::JoinHandle<()>,
 }
 
 impl SqlRaftGroup {
@@ -1560,7 +1717,7 @@ impl SqlRaftGroup {
             ));
         }
         fs::create_dir_all(group_dir)?;
-        let log_store = DurableLogStore::open(&group_dir.join("raft.sqlite"))?;
+        let log_store = SegmentLogStore::open(&group_dir.join("raft_log"))?;
         let state_machine = SqlStateMachine::open(
             cluster_id,
             group_id,
@@ -1569,6 +1726,18 @@ impl SqlRaftGroup {
             self_url.to_string(),
             cluster_token.to_string(),
         )?;
+
+        // Reconcile any committed Raft entries if `state.db` (`synchronous = NORMAL`) rolled back
+        // un-checkpointed frames on physical power loss (`P <= S <= A <= C <= D`).
+        {
+            let sm_clone = state_machine.clone();
+            let ls_clone = log_store.clone();
+            tokio::task::spawn_blocking(move || {
+                sm_clone.reconcile_committed_suffix_sync(&ls_clone, bootstrap_single)
+            })
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
+        }
 
         let cfg = RaftConfig {
             cluster_name: format!("{}:{}", cluster_id, group_id),
@@ -1592,7 +1761,7 @@ impl SqlRaftGroup {
         let network = HttpRaftNetworkFactory {
             group_id: group_id.to_string(),
             cluster_token: cluster_token.to_string(),
-            client: http_client,
+            client: http_client.clone(),
             sm: state_machine.clone(),
         };
 
@@ -1625,6 +1794,8 @@ impl SqlRaftGroup {
             }
         }
 
+        let (coalescer, coalescer_handle) = WriteCoalescer::spawn(raft.clone());
+
         Ok(Arc::new(Self {
             cluster_id: cluster_id.to_string(),
             group_id: group_id.to_string(),
@@ -1633,7 +1804,17 @@ impl SqlRaftGroup {
             raft,
             log_store,
             state_machine,
+            forward_client: http_client,
+            coalescer,
+            coalescer_handle,
         }))
+    }
+
+    pub async fn shutdown(&self) {
+        self.coalescer_handle.abort();
+        let _ = self.log_store.persist_committed_hint().await;
+        self.state_machine.shutdown_readers();
+        let _ = self.raft.shutdown().await;
     }
 
     pub async fn wait_for_leader(&self, timeout: Duration) -> Option<u64> {
@@ -1649,8 +1830,23 @@ impl SqlRaftGroup {
         }
     }
 
-    /// Validates, normalizes, and proposes a deterministic SQL transaction to Raft,
-    /// forwarding transparently to the current leader if invoked on a follower/learner.
+    /// Pillar `A3.3` — Zero-RTT solo-voter linearizability check: when this node is the active
+    /// leader of a stable single-voter group with zero learners and all committed entries are
+    /// applied locally, no remote quorum exists that could have elected a newer leader.
+    #[inline]
+    fn is_stable_solo_leader(&self) -> bool {
+        let rx = self.raft.metrics();
+        let m = rx.borrow();
+        if m.state != ServerState::Leader || m.current_leader != Some(self.node_id) {
+            return false;
+        }
+        let vcount = m.membership_config.voter_ids().count();
+        let ncount = m.membership_config.nodes().count();
+        let applied_idx = m.last_applied.map(|l| l.index).unwrap_or(0);
+        let log_idx = m.last_log_index.unwrap_or(0);
+        vcount == 1 && ncount == 1 && applied_idx >= log_idx
+    }
+
     pub async fn execute_write_tx(
         &self,
         client_id: String,
@@ -1688,8 +1884,8 @@ impl SqlRaftGroup {
             materialized_at_utc: now_iso,
         };
 
-        match self.raft.client_write(cmd.clone()).await {
-            Ok(resp) => Ok(resp.data),
+        match self.coalescer.submit(cmd.clone()).await {
+            Ok(res) => Ok(res),
             Err(RaftError::APIError(openraft::error::ClientWriteError::ForwardToLeader(fwd))) => {
                 if let Some(leader_node) = fwd.leader_node {
                     let url = format!(
@@ -1697,11 +1893,8 @@ impl SqlRaftGroup {
                         leader_node.addr.trim_end_matches('/'),
                         self.group_id
                     );
-                    let client = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(10))
-                        .build()
-                        .map_err(|e| e.to_string())?;
-                    let r = client
+                    let r = self
+                        .forward_client
                         .post(&url)
                         .header("x-meshsql-token", &self.state_machine.cluster_token)
                         .json(&cmd)
@@ -1727,12 +1920,10 @@ impl SqlRaftGroup {
         &self,
         cmd: TransactionCommand,
     ) -> Result<TxApplyResult, String> {
-        let resp = self
-            .raft
-            .client_write(cmd)
+        self.coalescer
+            .submit(cmd)
             .await
-            .map_err(|e| format!("[RaftWriteError] {}", e))?;
-        Ok(resp.data)
+            .map_err(|e| format!("[RaftWriteError] {}", e))
     }
 
     pub async fn execute_query(
@@ -1742,7 +1933,7 @@ impl SqlRaftGroup {
         dialect: SqlDialectProfile,
         consistency: ReadConsistency,
     ) -> Result<QueryResultSet, String> {
-        if consistency == ReadConsistency::Linearizable {
+        if consistency == ReadConsistency::Linearizable && !self.is_stable_solo_leader() {
             match self.raft.ensure_linearizable().await {
                 Ok(_) => {}
                 Err(RaftError::APIError(openraft::error::CheckIsLeaderError::ForwardToLeader(
@@ -1754,17 +1945,14 @@ impl SqlRaftGroup {
                             leader_node.addr.trim_end_matches('/'),
                             self.group_id
                         );
-                        let client = reqwest::Client::builder()
-                            .timeout(Duration::from_secs(10))
-                            .build()
-                            .map_err(|e| e.to_string())?;
                         let body = serde_json::json!({
                             "sql": sql,
                             "params": params,
                             "dialect": dialect,
                             "consistency": consistency,
                         });
-                        let r = client
+                        let r = self
+                            .forward_client
                             .post(&url)
                             .header("x-meshsql-token", &self.state_machine.cluster_token)
                             .json(&body)
@@ -1779,7 +1967,9 @@ impl SqlRaftGroup {
                         }
                         return r.json::<QueryResultSet>().await.map_err(|e| e.to_string());
                     }
-                    return Err("[NoActiveLeader] Linearizable read unavailable during election".to_string());
+                    return Err(
+                        "[NoActiveLeader] Linearizable read unavailable during election".to_string(),
+                    );
                 }
                 Err(e) => return Err(format!("[LinearizableBarrierError] {}", e)),
             }
@@ -1789,12 +1979,32 @@ impl SqlRaftGroup {
             .await
     }
 
-    /// Elastic MeshFS-style `peer add`:
-    /// 1. Registers peer URL and seals a fresh CAS snapshot if data exists.
-    /// 2. Admits peer as Learner (`blocking = true`) until hydrated & caught up.
-    /// 3. Under `ElasticAuto`:
-    ///    - `N = 2` -> keeps `1 Voter + 1 Hot Learner` (zero write freeze on peer reboot!).
-    ///    - `N >= 3` -> promotes all `N` nodes to Full Voters via OpenRaft Joint Consensus!
+    /// Pillar `A4` — Direct `MSF1` binary query execution (skips `serde_json::Value` tree).
+    pub async fn execute_query_f1_binary(
+        &self,
+        req_seq: u32,
+        sql: &str,
+        params: Vec<SqlParam>,
+        dialect: SqlDialectProfile,
+        consistency: ReadConsistency,
+    ) -> Vec<u8> {
+        if consistency == ReadConsistency::Linearizable && !self.is_stable_solo_leader() {
+            match self.raft.ensure_linearizable().await {
+                Ok(_) => {}
+                Err(e) => {
+                    return encode_f1_error(
+                        req_seq,
+                        "LinearizableBarrierError",
+                        &e.to_string(),
+                    );
+                }
+            }
+        }
+        self.state_machine
+            .execute_read_f1_binary(req_seq, sql, params, dialect)
+            .await
+    }
+
     pub async fn add_peer(
         &self,
         peer_id: u64,
@@ -1837,9 +2047,6 @@ impl SqlRaftGroup {
         Ok(self.topology_status().await)
     }
 
-    /// Elastic `peer remove`: safely steps down membership while quorum holds.
-    /// Under `ElasticAuto`, stepping down `3 -> 2` transitions cleanly to `1 Primary Voter + 1 Hot Learner`
-    /// (`retain = true` before pruning the removed node) so the remaining 2-server pair never locks up!
     pub async fn remove_peer(
         &self,
         remove_id: u64,
@@ -1854,12 +2061,12 @@ impl SqlRaftGroup {
             .collect();
 
         if remaining.is_empty() {
-            return Err("[CannotRemoveLastNode] At least 1 node must remain in the group".to_string());
+            return Err(
+                "[CannotRemoveLastNode] At least 1 node must remain in the group".to_string(),
+            );
         }
 
         if policy == TopologyPolicy::ElasticAuto && remaining.len() == 2 {
-            // Pick current leader (if among remaining) or lowest remaining node ID as sole voter,
-            // keeping the 2nd survivor as a caught-up learner (`retain = true`), then drop `remove_id`.
             let sole_voter = metrics
                 .current_leader
                 .filter(|l| remaining.contains(l))
@@ -1867,24 +2074,18 @@ impl SqlRaftGroup {
             let mut target_voters = BTreeSet::new();
             target_voters.insert(sole_voter);
 
-            // First transition voters to `{sole_voter}` while retaining learners, then drop `remove_id`
             self.raft
                 .change_membership(target_voters.clone(), true)
                 .await
                 .map_err(|e| format!("[StepDownToTwoAutoError] {}", e))?;
-            // Remove `remove_id` from learner set by changing membership with `retain = false` only if 1 node,
-            // or using `Members` change; in OpenRaft 0.9, `ChangeMembers::RemoveNodes` removes learner cleanly:
+
             let mut drop_set = BTreeSet::new();
             drop_set.insert(remove_id);
             self.raft
-                .change_membership(
-                    openraft::ChangeMembers::RemoveNodes(drop_set),
-                    false,
-                )
+                .change_membership(openraft::ChangeMembers::RemoveNodes(drop_set), false)
                 .await
                 .map_err(|e| format!("[DropRemovedLearnerError] {}", e))?;
         } else {
-            // Either StrictQuorum or remaining == 1 or remaining >= 3
             let _ = &mut remaining;
             self.raft
                 .change_membership(remaining, false)
@@ -1918,7 +2119,7 @@ impl SqlRaftGroup {
             ),
         };
 
-        let (gen, applied) = self.state_machine.active_generation_and_applied().await;
+        let (gen, applied_idx) = self.state_machine.active_generation_and_applied_fast();
         TopologyStatus {
             group_id: self.group_id.clone(),
             node_id: self.node_id,
@@ -1929,7 +2130,7 @@ impl SqlRaftGroup {
             write_quorum_required: quorum,
             write_node_failures_tolerated: tolerated,
             mode_summary,
-            last_applied_index: applied.map(|l| l.index),
+            last_applied_index: applied_idx,
             active_generation: gen,
         }
     }
@@ -1953,9 +2154,7 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()>
     }
     fs::rename(&tmp, path)?;
     if let Some(parent) = path.parent() {
-        if let Ok(df) = File::open(parent) {
-            let _ = df.sync_all();
-        }
+        File::open(parent)?.sync_all()?;
     }
     Ok(())
 }

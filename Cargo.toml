@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 [package]
 name = "podmesh-meshsql"
-version = "2.5.6"
+version = "2.6.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 authors = ["Xavier de Poorter <xavier@xavdp.pro>", "PodMesh Team"]
@@ -24,6 +24,8 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
 hex = "0.4"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 openraft = { version = "=0.9.21", features = ["serde", "storage-v2"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "backup", "limits"] }
@@ -31,6 +33,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sqlparser = "0.64.0"
 tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

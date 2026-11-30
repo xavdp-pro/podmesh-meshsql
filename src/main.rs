@@ -8,7 +8,7 @@ use podmesh_meshsql::partition::{MeshSqlNode, PartitionKind};
 use podmesh_meshsql::raft_group::{
     assert_safe_sqlite_version, ParameterizedStatement, ReadConsistency, TopologyPolicy,
 };
-use podmesh_meshsql::server::build_http_router;
+use podmesh_meshsql::server::serve_multiplexed_tcp;
 use podmesh_meshsql::sql_guard::SqlDialectProfile;
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -242,13 +242,11 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 cli.socket.display()
             );
 
-            let app = build_http_router(node.clone());
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await
-                .map_err(|e| e.to_string())?;
+            serve_multiplexed_tcp(listener, node.clone(), async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .map_err(|e| e.to_string())?;
             node.shutdown().await;
             Ok(())
         }
