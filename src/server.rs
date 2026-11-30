@@ -729,6 +729,60 @@ async fn dispatch_uds_command(raw: &str, node: &Arc<MeshSqlNode>) -> serde_json:
                 Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
             }
         }
+        "snapshot_seal" => {
+            let Ok(grp) = node.get_writable_group(group).await else {
+                return serde_json::json!({ "ok": false, "error": "UnknownGroup" });
+            };
+            match grp.state_machine.seal_cas_snapshot().await {
+                Ok(m) => serde_json::json!({ "ok": true, "manifest": m }),
+                Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+        "partition_create" => {
+            let Ok(req) = serde_json::from_value::<CreatePartitionRequest>(v.clone()) else {
+                return serde_json::json!({ "ok": false, "error": "InvalidPartitionCreatePayload" });
+            };
+            match node.create_partition(&req.partition_id, req.kind).await {
+                Ok(desc) => serde_json::json!({ "ok": true, "partition": desc }),
+                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+            }
+        }
+        "partition_seal" => {
+            let Ok(req) = serde_json::from_value::<PartitionNameRequest>(v.clone()) else {
+                return serde_json::json!({ "ok": false, "error": "InvalidPartitionSealPayload" });
+            };
+            match node.seal_partition(&req.partition_id).await {
+                Ok(desc) => serde_json::json!({ "ok": true, "partition": desc }),
+                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+            }
+        }
+        "partition_drop" => {
+            let Ok(req) = serde_json::from_value::<PartitionNameRequest>(v.clone()) else {
+                return serde_json::json!({ "ok": false, "error": "InvalidPartitionDropPayload" });
+            };
+            match node.drop_partition(&req.partition_id).await {
+                Ok(desc) => serde_json::json!({ "ok": true, "partition": desc }),
+                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+            }
+        }
+        "scatter_query" => {
+            let Ok(req) = serde_json::from_value::<ScatterQueryRequest>(v.clone()) else {
+                return serde_json::json!({ "ok": false, "error": "InvalidScatterQueryPayload" });
+            };
+            match node
+                .scatter_gather_query(
+                    req.partitions,
+                    req.sql,
+                    req.params,
+                    req.dialect,
+                    req.consistency,
+                )
+                .await
+            {
+                Ok(res) => serde_json::json!({ "ok": true, "result": res }),
+                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+            }
+        }
         _ => serde_json::json!({ "ok": false, "error": format!("UnknownOp: {}", op) }),
     }
 }

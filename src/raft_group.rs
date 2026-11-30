@@ -25,7 +25,7 @@ use rusqlite::types::Value as RusqliteValue;
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Write};
 use std::ops::{Bound, RangeBounds};
@@ -517,6 +517,9 @@ pub struct SqlStateMachine {
     pub cluster_token: String,
     inner: AsyncMutex<ActiveDbState>,
     peer_urls: Mutex<Vec<String>>,
+    /// Warm read-only WAL connections keyed by `(generation, schema_epoch)` so `SELECT`s
+    /// reuse SQLite's page cache and `prepare_cached` bytecode without writer contention.
+    reader_pool: Mutex<Vec<(u64, u64, Connection)>>,
 }
 
 impl SqlStateMachine {
@@ -581,6 +584,7 @@ impl SqlStateMachine {
                 latest_snapshot,
             }),
             peer_urls: Mutex::new(Vec::new()),
+            reader_pool: Mutex::new(Vec::new()),
         }))
     }
 
@@ -610,17 +614,17 @@ impl SqlStateMachine {
         g.latest_snapshot.clone()
     }
 
-    /// Executes a read-only `SELECT` / `EXPLAIN` query against a separate WAL reader connection
-    /// so readers never contend with the Raft state-machine writer mutex.
+    /// Executes a read-only `SELECT` / `EXPLAIN` query against a pooled warm WAL reader connection
+    /// so readers reuse SQLite's 64 MiB page cache and `prepare_cached` bytecode without writer contention.
     pub async fn execute_read_query(
-        &self,
+        self: &Arc<Self>,
         sql: &str,
         params: Vec<SqlParam>,
         dialect: SqlDialectProfile,
         consistency: ReadConsistency,
     ) -> Result<QueryResultSet, String> {
         let validated_sql = validate_read_only_sql(sql, dialect).map_err(|e| e.to_string())?;
-        let (db_path, generation, last_applied_index) = {
+        let (db_path, generation, schema_epoch, last_applied_index) = {
             let g = self.inner.lock().await;
             if g.conn.is_none() {
                 return Err(
@@ -631,59 +635,93 @@ impl SqlStateMachine {
             (
                 g.db_path.clone(),
                 g.generation,
+                g.schema_epoch,
                 g.last_applied.map(|l| l.index),
             )
         };
 
+        let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = Connection::open_with_flags(&db_path, flags)
-                .map_err(|e| format!("[ReadOpenError] {}", e))?;
-            conn.busy_timeout(Duration::from_secs(5))
-                .map_err(|e| e.to_string())?;
-
-            let mut stmt = conn
-                .prepare(&validated_sql)
-                .map_err(|e| format!("[QueryPrepareError] {}", e))?;
-            let col_names: Vec<String> =
-                stmt.column_names().map(|s| s.to_string()).collect();
-            let col_count = col_names.len();
-            let bound: Vec<RusqliteValue> = params.iter().map(|p| p.to_rusqlite()).collect();
-
-            let mut rows_iter = stmt
-                .query(params_from_iter(bound.iter()))
-                .map_err(|e| format!("[QueryExecError] {}", e))?;
-            let mut rows_out = Vec::new();
-            while let Some(row) = rows_iter
-                .next()
-                .map_err(|e| format!("[RowFetchError] {}", e))?
-            {
-                let mut rvec = Vec::with_capacity(col_count);
-                for idx in 0..col_count {
-                    let v: RusqliteValue =
-                        row.get(idx).map_err(|e| format!("[CellDecodeError] {}", e))?;
-                    let jv = match v {
-                        RusqliteValue::Null => serde_json::Value::Null,
-                        RusqliteValue::Integer(i) => serde_json::json!(i),
-                        RusqliteValue::Real(f) => serde_json::json!(f),
-                        RusqliteValue::Text(s) => serde_json::Value::String(s),
-                        RusqliteValue::Blob(b) => {
-                            serde_json::json!({ "$hex": hex::encode(b) })
-                        }
-                    };
-                    rvec.push(jv);
+            let mut pooled_conn = None;
+            if let Ok(mut pool) = this.reader_pool.lock() {
+                while let Some((g_id, s_ep, c)) = pool.pop() {
+                    if g_id == generation && s_ep == schema_epoch {
+                        pooled_conn = Some(c);
+                        break;
+                    }
                 }
-                rows_out.push(rvec);
             }
 
-            Ok(QueryResultSet {
-                columns: col_names,
-                rows: rows_out,
-                consistency,
-                last_applied_index,
-                generation,
-            })
+            let conn = match pooled_conn {
+                Some(c) => c,
+                None => {
+                    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                    let c = Connection::open_with_flags(&db_path, flags)
+                        .map_err(|e| format!("[ReadOpenError] {}", e))?;
+                    c.busy_timeout(Duration::from_secs(5))
+                        .map_err(|e| e.to_string())?;
+                    let _ = c.execute_batch(
+                        "PRAGMA cache_size = -65536;
+                         PRAGMA temp_store = MEMORY;",
+                    );
+                    c
+                }
+            };
+
+            let query_res = (|| -> Result<QueryResultSet, String> {
+                let mut stmt = conn
+                    .prepare_cached(&validated_sql)
+                    .map_err(|e| format!("[QueryPrepareError] {}", e))?;
+                let col_names: Vec<String> =
+                    stmt.column_names().map(|s| s.to_string()).collect();
+                let col_count = col_names.len();
+                let bound: Vec<RusqliteValue> = params.iter().map(|p| p.to_rusqlite()).collect();
+
+                let mut rows_iter = stmt
+                    .query(params_from_iter(bound.iter()))
+                    .map_err(|e| format!("[QueryExecError] {}", e))?;
+                let mut rows_out = Vec::new();
+                while let Some(row) = rows_iter
+                    .next()
+                    .map_err(|e| format!("[RowFetchError] {}", e))?
+                {
+                    let mut rvec = Vec::with_capacity(col_count);
+                    for idx in 0..col_count {
+                        let v: RusqliteValue =
+                            row.get(idx).map_err(|e| format!("[CellDecodeError] {}", e))?;
+                        let jv = match v {
+                            RusqliteValue::Null => serde_json::Value::Null,
+                            RusqliteValue::Integer(i) => serde_json::json!(i),
+                            RusqliteValue::Real(f) => serde_json::json!(f),
+                            RusqliteValue::Text(s) => serde_json::Value::String(s),
+                            RusqliteValue::Blob(b) => {
+                                serde_json::json!({ "$hex": hex::encode(b) })
+                            }
+                        };
+                        rvec.push(jv);
+                    }
+                    rows_out.push(rvec);
+                }
+
+                Ok(QueryResultSet {
+                    columns: col_names,
+                    rows: rows_out,
+                    consistency,
+                    last_applied_index,
+                    generation,
+                })
+            })();
+
+            if query_res.is_ok() {
+                if let Ok(mut pool) = this.reader_pool.lock() {
+                    if pool.len() < 16 {
+                        pool.push((generation, schema_epoch, conn));
+                    }
+                }
+            }
+
+            query_res
         })
         .await
         .map_err(|e| e.to_string())?
@@ -785,6 +823,9 @@ impl SqlStateMachine {
             let mut g = this.inner.blocking_lock();
             // Drop open SQLite file descriptors BEFORE renaming directory
             g.conn = None;
+            if let Ok(mut rp) = this.reader_pool.lock() {
+                rp.clear();
+            }
 
             let old_gen_dir = db_path_now
                 .parent()
@@ -945,6 +986,8 @@ fn open_and_init_state_db(path: &Path) -> io::Result<Connection> {
          PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -65536;
+         PRAGMA temp_store = MEMORY;
          CREATE TABLE IF NOT EXISTS _meshsql_meta (
              k TEXT PRIMARY KEY,
              v TEXT NOT NULL
@@ -1090,15 +1133,21 @@ fn apply_entries_to_conn(
 
                     for st in &cmd.statements {
                         let upper = st.sql.trim_start().to_ascii_uppercase();
-                        if upper.starts_with("CREATE ")
+                        let is_ddl = upper.starts_with("CREATE ")
                             || upper.starts_with("ALTER ")
-                            || upper.starts_with("DROP ")
-                        {
+                            || upper.starts_with("DROP ");
+                        if is_ddl {
                             bumped_schema = true;
                         }
                         let bound: Vec<RusqliteValue> =
                             st.params.iter().map(|p| p.to_rusqlite()).collect();
-                        match tx.execute(&st.sql, params_from_iter(bound.iter())) {
+                        let exec_res = if is_ddl {
+                            tx.execute(&st.sql, params_from_iter(bound.iter()))
+                        } else {
+                            tx.prepare_cached(&st.sql)
+                                .and_then(|mut s| s.execute(params_from_iter(bound.iter())))
+                        };
+                        match exec_res {
                             Ok(changed) => {
                                 per_stmt.push(changed);
                                 total_rows = total_rows.saturating_add(changed);
@@ -1278,6 +1327,9 @@ impl RaftStateMachine<SqlRaftTypes> for Arc<SqlStateMachine> {
         tokio::task::spawn_blocking(move || {
             let mut g = this.inner.blocking_lock();
             g.conn = None;
+            if let Ok(mut rp) = this.reader_pool.lock() {
+                rp.clear();
+            }
 
             let new_gen = g.generation + 1;
             let new_gen_dir = this
@@ -1611,9 +1663,16 @@ impl SqlRaftGroup {
         }
         let now_iso = chrono::Utc::now().to_rfc3339();
         let mut normalized = Vec::with_capacity(raw_statements.len());
+        let mut template_cache: HashMap<String, String> = HashMap::new();
         for st in raw_statements {
-            let clean_sql = validate_and_normalize_write_sql(&st.sql, dialect, &now_iso)
-                .map_err(|e| e.to_string())?;
+            let clean_sql = if let Some(cached) = template_cache.get(&st.sql) {
+                cached.clone()
+            } else {
+                let c = validate_and_normalize_write_sql(&st.sql, dialect, &now_iso)
+                    .map_err(|e| e.to_string())?;
+                template_cache.insert(st.sql.clone(), c.clone());
+                c
+            };
             normalized.push(ParameterizedStatement {
                 sql: clean_sql,
                 params: st.params,
