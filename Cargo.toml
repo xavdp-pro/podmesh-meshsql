@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "podmesh-meshsql"
+version = "2.5.6"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+authors = ["Xavier de Poorter <xavier@xavdp.pro>", "PodMesh Team"]
+description = "Sovereign 1-to-N P2P Distributed SQL Engine backed by OpenRaft, SQLite WAL & MeshFS BLAKE3 CAS"
+repository = "https://github.com/xavdp-pro/podmesh-meshsql"
+
+[lib]
+name = "podmesh_meshsql"
+path = "src/lib.rs"
+
+[[bin]]
+name = "meshsql"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+blake3 = "1.5"
+bytes = "1.5"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+openraft = { version = "=0.9.21", features = ["serde", "storage-v2"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup", "limits"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sqlparser = "0.64.0"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.12"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
