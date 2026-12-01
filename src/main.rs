@@ -48,6 +48,10 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:7445", env = "MESHSQL_BIND")]
         bind: String,
 
+        /// Disable TCP listener completely for standalone single-cell UDS-only isolation (`1 Organelle = 1 Socket`)
+        #[arg(long, default_value_t = false, env = "MESHSQL_NO_TCP")]
+        no_tcp: bool,
+
         /// Advertised peer base URL (defaults to `http://<bind>`)
         #[arg(long, env = "MESHSQL_ADVERTISE_URL")]
         advertise_url: Option<String>,
@@ -207,13 +211,20 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             cluster_id,
             node_id,
             bind,
+            no_tcp,
             advertise_url,
             state_dir,
             cas_dir,
             cluster_token,
             bootstrap,
         } => {
-            let self_url = advertise_url.unwrap_or_else(|| format!("http://{}", bind));
+            let self_url = advertise_url.unwrap_or_else(|| {
+                if no_tcp || bind == "none" {
+                    format!("unix://{}", cli.socket.display())
+                } else {
+                    format!("http://{}", bind)
+                }
+            });
             let node = MeshSqlNode::start(
                 &cluster_id,
                 node_id,
@@ -230,23 +241,53 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let _uds_handle = podmesh_meshsql::server::spawn_uds_listener(&cli.socket, node.clone())
                 .map_err(|e| format!("UDS bind failed on {}: {}", cli.socket.display(), e))?;
 
-            let listener = tokio::net::TcpListener::bind(&bind)
-                .await
-                .map_err(|e| format!("TCP bind failed on {}: {}", bind, e))?;
+            let wait_shutdown = async {
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut sigterm = signal(SignalKind::terminate()).ok();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {},
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {},
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            };
 
-            tracing::info!(
-                "MeshSQL v{} (SQLite {}) listening on http://{} + UDS {}",
-                env!("CARGO_PKG_VERSION"),
-                rusqlite::version(),
-                bind,
-                cli.socket.display()
-            );
+            if no_tcp || bind == "none" {
+                tracing::info!(
+                    "MeshSQL v{} (SQLite {}) listening on UDS-only {} (TCP disabled)",
+                    env!("CARGO_PKG_VERSION"),
+                    rusqlite::version(),
+                    cli.socket.display()
+                );
+                wait_shutdown.await;
+            } else {
+                let listener = tokio::net::TcpListener::bind(&bind)
+                    .await
+                    .map_err(|e| format!("TCP bind failed on {}: {}", bind, e))?;
 
-            serve_multiplexed_tcp(listener, node.clone(), async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+                tracing::info!(
+                    "MeshSQL v{} (SQLite {}) listening on http://{} + UDS {}",
+                    env!("CARGO_PKG_VERSION"),
+                    rusqlite::version(),
+                    bind,
+                    cli.socket.display()
+                );
+
+                serve_multiplexed_tcp(listener, node.clone(), wait_shutdown)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             node.shutdown().await;
             Ok(())
         }

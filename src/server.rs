@@ -670,10 +670,21 @@ pub fn spawn_uds_listener(
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        let mode = fs::metadata(parent)?.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing UDS bind: parent directory {} has non-private mode {:o} (expected 0700)",
+                    parent.display(),
+                    mode
+                ),
+            ));
+        }
     }
     if socket_path.exists() {
-        let _ = fs::remove_file(socket_path);
+        fs::remove_file(socket_path)?;
     }
     let listener = UnixListener::bind(socket_path)?;
     fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
