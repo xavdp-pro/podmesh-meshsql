@@ -37,7 +37,7 @@ install -m 0755 "${RUST_BIN}" "${BUILD_DIR}/usr/bin/meshsql"
 
 cat <<'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshsql.service"
 [Unit]
-Description=PodMesh MeshSQL Sovereign 1-to-N P2P Distributed SQL Engine v2.5.6
+Description=PodMesh MeshSQL Sovereign 1-to-N P2P Distributed SQL Engine v2.6.0
 After=network-online.target
 Wants=network-online.target
 Documentation=https://github.com/xavdp-pro/podmesh-meshsql
@@ -76,9 +76,10 @@ Recommends: podmesh-meshfs (>= 2.5.6)
 Provides: meshsql
 Maintainer: Xavier de Poorter <xavier@xavdp.pro>
 Homepage: https://github.com/xavdp-pro/podmesh-meshsql
-Description: Sovereign 1-to-N P2P Distributed SQL Engine backed by MeshFS CAS (v2.5.6)
+Description: Sovereign 1-to-N P2P Distributed SQL Engine backed by MeshFS CAS (v2.6.0)
  Safe-Rust (#![forbid(unsafe_code)]) distributed relational SQL engine combining
- OpenRaft 0.9.21 consensus, bundled SQLite WAL (>= 3.51.3 STRICT), differential
+ OpenRaft 0.9.21 consensus, single-fdatasync binary segment log, multiplexed
+ MSF1 binary wire protocol, bundled SQLite 3.54.1 WAL STRICT, differential
  64 KiB BLAKE3 MeshFS CAS snapshot hydration, automatic generation quarantine
  and self-healing, and autonomous RANGE/HASH Multi-Raft partitioning.
 EOF
