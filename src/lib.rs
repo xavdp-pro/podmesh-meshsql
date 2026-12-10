@@ -770,4 +770,207 @@ mod tests {
         node2.shutdown().await;
         handle2.abort();
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_10_uid_acl_so_peercred_least_privilege_enforcement() {
+        use crate::f1_proto::{MSF1_AUTH_NO, MSF1_MAGIC};
+        use crate::server::{spawn_uds_listener_with_security, UdsSecurityConfig};
+        use crate::sql_guard::{validate_statement_for_uid_role, UidSqlRole};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        // 1. Refuse non-private socket mode without explicit --uid-acl
+        assert!(UdsSecurityConfig::from_cli(None, "0660").is_err());
+
+        // 2. AST role matrix: Admin vs AppDml vs AppendOnly vs Reader
+        assert!(validate_statement_for_uid_role(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)",
+            SqlDialectProfile::Standard,
+            UidSqlRole::Admin
+        )
+        .is_ok());
+
+        for allowed_dml in [
+            "INSERT INTO t(id, v) VALUES(1, 'a')",
+            "UPDATE t SET v = 'b' WHERE id = 1",
+            "DELETE FROM t WHERE id = 1",
+        ] {
+            assert!(validate_statement_for_uid_role(
+                allowed_dml,
+                SqlDialectProfile::Standard,
+                UidSqlRole::AppDml
+            )
+            .is_ok());
+        }
+
+        for forbidden_ddl in [
+            "CREATE TABLE evil(id INT)",
+            "ALTER TABLE t ADD COLUMN c TEXT",
+            "DROP TABLE t",
+            "TRUNCATE TABLE t",
+            "PRAGMA writable_schema = ON",
+            "VACUUM",
+        ] {
+            let err = validate_statement_for_uid_role(
+                forbidden_ddl,
+                SqlDialectProfile::Standard,
+                UidSqlRole::AppDml,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "ErrDdlForbiddenForAppRole");
+        }
+
+        // AppendOnly allows pure INSERT, blocks UPDATE/DELETE/REPLACE/DO UPDATE
+        assert!(validate_statement_for_uid_role(
+            "INSERT INTO audit_log(id, msg) VALUES(1, 'boot')",
+            SqlDialectProfile::Standard,
+            UidSqlRole::AppendOnly
+        )
+        .is_ok());
+        for forbidden_append in [
+            "DELETE FROM audit_log WHERE id = 1",
+            "UPDATE audit_log SET msg = 'tampered' WHERE id = 1",
+            "INSERT OR REPLACE INTO audit_log(id, msg) VALUES(1, 'tampered')",
+            "INSERT INTO audit_log(id, msg) VALUES(1, 'tampered') ON CONFLICT(id) DO UPDATE SET msg = 'tampered'",
+        ] {
+            let err = validate_statement_for_uid_role(
+                forbidden_append,
+                SqlDialectProfile::Standard,
+                UidSqlRole::AppendOnly,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "ErrMutationForbiddenForAppendRole");
+        }
+
+        // Reader blocks all writes
+        let r_err = validate_statement_for_uid_role(
+            "INSERT INTO t(id) VALUES(1)",
+            SqlDialectProfile::Standard,
+            UidSqlRole::Reader,
+        )
+        .unwrap_err();
+        assert_eq!(r_err.code, "ErrWriteForbiddenForReaderRole");
+
+        // 3. Live UDS SO_PEERCRED test: map current effective UID to `app` (DML-only)
+        let tmp = TempDir::new().unwrap();
+        let (node, _url, tcp_handle) = spawn_test_node(
+            "c-uid-acl",
+            1,
+            &tmp.path().join("state"),
+            &tmp.path().join("cas"),
+            true,
+        )
+        .await;
+        let grp = node.get_writable_group("main").await.unwrap();
+        grp.wait_for_leader(Duration::from_secs(3)).await.unwrap();
+
+        // Admin schema bootstrap (as DB owner / migration phase)
+        node.execute_routed_write(
+            &["main".to_string()],
+            "db-migrator".to_string(),
+            "mig-1".to_string(),
+            vec![ParameterizedStatement {
+                sql: "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT".to_string(),
+                params: vec![],
+            }],
+            SqlDialectProfile::Standard,
+        )
+        .await
+        .unwrap();
+
+        // Discover our own kernel UID via a quick local UDS pair
+        let probe_sock = tmp.path().join("probe.sock");
+        let probe_listener = tokio::net::UnixListener::bind(&probe_sock).unwrap();
+        let connect_fut = UnixStream::connect(&probe_sock);
+        let accept_fut = probe_listener.accept();
+        let (_c, accept_res) = tokio::join!(connect_fut, accept_fut);
+        let (s, _) = accept_res.unwrap();
+        let my_uid = s.peer_cred().unwrap().uid();
+        drop(probe_listener);
+
+        let app_sock = tmp.path().join("sock_app/meshsql.sock");
+        let app_cfg =
+            UdsSecurityConfig::from_cli(Some(&format!("{}:app", my_uid)), "0660").unwrap();
+        let app_handle =
+            spawn_uds_listener_with_security(&app_sock, node.clone(), app_cfg).unwrap();
+
+        let uds_req = |sock: std::path::PathBuf, payload: serde_json::Value| async move {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut line = serde_json::to_string(&payload).unwrap();
+            line.push('\n');
+            w.write_all(line.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            BufReader::new(r).read_line(&mut out).await.unwrap();
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()
+        };
+
+        // App UID can INSERT & SELECT
+        let ins_res = uds_req(
+            app_sock.clone(),
+            serde_json::json!({
+                "op": "tx",
+                "client_id": "helm-engine",
+                "request_id": "req-ins-1",
+                "statements": [{ "sql": "INSERT INTO items(id, name) VALUES(1, 'capsule-alpha')", "params": [] }]
+            }),
+        )
+        .await;
+        assert_eq!(ins_res["ok"], serde_json::json!(true), "ins_res={}", ins_res);
+
+        // App UID attempting DROP TABLE fails closed with ErrDdlForbiddenForAppRole!
+        let drop_res = uds_req(
+            app_sock.clone(),
+            serde_json::json!({
+                "op": "tx",
+                "client_id": "helm-engine",
+                "request_id": "req-drop-1",
+                "statements": [{ "sql": "DROP TABLE items", "params": [] }]
+            }),
+        )
+        .await;
+        assert_eq!(drop_res["ok"], serde_json::json!(false));
+        assert_eq!(drop_res["code"], serde_json::json!("ErrDdlForbiddenForAppRole"));
+
+        // App UID attempting administrative partition_drop fails closed with ErrAdminRoleRequired!
+        let adm_res = uds_req(
+            app_sock.clone(),
+            serde_json::json!({
+                "op": "partition_drop",
+                "partition_id": "main"
+            }),
+        )
+        .await;
+        assert_eq!(adm_res["ok"], serde_json::json!(false));
+        assert_eq!(adm_res["code"], serde_json::json!("ErrAdminRoleRequired"));
+
+        // 4. Unlisted foreign UID on UDS is rejected closed on both JSON-line and MSF1 binary!
+        let foreign_uid = if my_uid == 65432 { 65431 } else { 65432 };
+        let locked_sock = tmp.path().join("sock_locked/meshsql.sock");
+        let locked_cfg =
+            UdsSecurityConfig::from_cli(Some(&format!("{}:admin", foreign_uid)), "0660").unwrap();
+        let locked_handle =
+            spawn_uds_listener_with_security(&locked_sock, node.clone(), locked_cfg).unwrap();
+
+        let unauth_json = uds_req(
+            locked_sock.clone(),
+            serde_json::json!({ "op": "status" }),
+        )
+        .await;
+        assert_eq!(unauth_json["ok"], serde_json::json!(false));
+        assert_eq!(unauth_json["code"], serde_json::json!("ErrUnauthorizedUid"));
+
+        let mut f1_stream = UnixStream::connect(&locked_sock).await.unwrap();
+        f1_stream.write_all(MSF1_MAGIC).await.unwrap();
+        f1_stream.write_all(&0u16.to_le_bytes()).await.unwrap();
+        let mut auth_reply = [0u8; 4];
+        f1_stream.read_exact(&mut auth_reply).await.unwrap();
+        assert_eq!(&auth_reply, MSF1_AUTH_NO);
+
+        app_handle.abort();
+        locked_handle.abort();
+        node.shutdown().await;
+        tcp_handle.abort();
+    }
 }

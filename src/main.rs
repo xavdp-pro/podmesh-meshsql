@@ -71,6 +71,14 @@ enum Commands {
         /// Bootstrap a 1-node solo Raft voter if uninitialized (set false on joining peers)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set, env = "MESHSQL_BOOTSTRAP")]
         bootstrap: bool,
+
+        /// Optional kernel SO_PEERCRED UID ACL map on UDS (e.g. "1101:admin,1100:app,1190:reader")
+        #[arg(long, env = "MESHSQL_UID_ACL")]
+        uid_acl: Option<String>,
+
+        /// Octal permissions for the Unix Domain Socket (default "0600"; use "0660" with --uid-acl)
+        #[arg(long, default_value = "0600", env = "MESHSQL_SOCKET_MODE")]
+        socket_mode: String,
     },
 
     /// Query daemon cluster, quorum, and partition status over UDS
@@ -217,7 +225,11 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             cas_dir,
             cluster_token,
             bootstrap,
+            uid_acl,
+            socket_mode,
         } => {
+            let uds_security =
+                podmesh_meshsql::server::UdsSecurityConfig::from_cli(uid_acl.as_deref(), &socket_mode)?;
             let self_url = advertise_url.unwrap_or_else(|| {
                 if no_tcp || bind == "none" {
                     format!("unix://{}", cli.socket.display())
@@ -238,8 +250,12 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
 
             #[cfg(unix)]
-            let _uds_handle = podmesh_meshsql::server::spawn_uds_listener(&cli.socket, node.clone())
-                .map_err(|e| format!("UDS bind failed on {}: {}", cli.socket.display(), e))?;
+            let _uds_handle = podmesh_meshsql::server::spawn_uds_listener_with_security(
+                &cli.socket,
+                node.clone(),
+                uds_security,
+            )
+            .map_err(|e| format!("UDS bind failed on {}: {}", cli.socket.display(), e))?;
 
             let wait_shutdown = async {
                 #[cfg(unix)]

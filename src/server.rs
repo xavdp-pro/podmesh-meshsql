@@ -10,7 +10,7 @@ use crate::raft_group::{
     ParameterizedStatement, ReadConsistency, SqlParam, SqlRaftTypes, TopologyPolicy,
     TransactionCommand,
 };
-use crate::sql_guard::SqlDialectProfile;
+use crate::sql_guard::{validate_statement_for_uid_role, SqlDialectProfile, UidSqlRole};
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -22,6 +22,7 @@ use hyper_util::server::conn::auto::Builder as HyperConnBuilder;
 use hyper_util::service::TowerToHyperService;
 use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::fs;
 use std::io::Cursor;
@@ -645,7 +646,7 @@ where
                         let (mut reader, writer) = stream.into_split();
                         let mut magic = [0u8; 4];
                         if reader.read_exact(&mut magic).await.is_ok() {
-                            handle_f1_stream(reader, writer, n, true).await;
+                            handle_f1_stream(reader, writer, n, true, UidSqlRole::Admin).await;
                         }
                     } else {
                         let io = TokioIo::new(stream);
@@ -661,6 +662,97 @@ where
     Ok(())
 }
 
+/// Kernel `SO_PEERCRED` UDS authorization and socket file permission policy.
+#[derive(Debug, Clone)]
+pub struct UdsSecurityConfig {
+    /// Optional strict `UID -> UidSqlRole` allowlist. When `Some(map)`, any connecting kernel UID
+    /// absent from `map` is rejected closed at socket handshake. When `None`, defaults to `Admin`
+    /// on a strictly `0600` owner-only socket.
+    pub uid_acl: Option<BTreeMap<u32, UidSqlRole>>,
+    /// Unix socket permissions (default `0o600`; use `0o660` when `--uid-acl` is set).
+    pub socket_mode: u32,
+}
+
+impl Default for UdsSecurityConfig {
+    fn default() -> Self {
+        Self {
+            uid_acl: None,
+            socket_mode: 0o600,
+        }
+    }
+}
+
+impl UdsSecurityConfig {
+    pub fn parse_uid_acl(raw: &str) -> Result<BTreeMap<u32, UidSqlRole>, String> {
+        let mut map = BTreeMap::new();
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((uid_str, role_str)) = trimmed.split_once(':') else {
+                return Err(format!(
+                    "Invalid --uid-acl entry '{}' (expected '<uid>:<role>')",
+                    trimmed
+                ));
+            };
+            let uid = uid_str
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid numeric UID '{}' in --uid-acl", uid_str.trim()))?;
+            let role = UidSqlRole::parse(role_str)?;
+            map.insert(uid, role);
+        }
+        if map.is_empty() {
+            return Err("--uid-acl cannot be empty when specified".to_string());
+        }
+        Ok(map)
+    }
+
+    pub fn parse_socket_mode(raw: &str) -> Result<u32, String> {
+        let clean = raw.trim().trim_start_matches("0o").trim_start_matches("0O");
+        let mode = u32::from_str_radix(clean, 8)
+            .map_err(|_| format!("Invalid octal --socket-mode '{}'", raw))?;
+        if mode == 0 || mode > 0o666 {
+            return Err(format!(
+                "Invalid --socket-mode '{:o}' (must be between 0600 and 0666)",
+                mode
+            ));
+        }
+        Ok(mode)
+    }
+
+    pub fn from_cli(uid_acl_raw: Option<&str>, socket_mode_raw: &str) -> Result<Self, String> {
+        let socket_mode = Self::parse_socket_mode(socket_mode_raw)?;
+        let uid_acl = match uid_acl_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(Self::parse_uid_acl(raw)?),
+            None => None,
+        };
+        if (socket_mode & 0o077) != 0 && uid_acl.is_none() {
+            return Err(format!(
+                "Refusing non-private --socket-mode {:04o} without an explicit --uid-acl policy",
+                socket_mode
+            ));
+        }
+        Ok(Self {
+            uid_acl,
+            socket_mode,
+        })
+    }
+
+    pub fn resolve_uid_role(&self, caller_uid: u32) -> Result<UidSqlRole, String> {
+        match &self.uid_acl {
+            None => Ok(UidSqlRole::Admin),
+            Some(map) => map.get(&caller_uid).copied().ok_or_else(|| {
+                format!(
+                    "[ErrUnauthorizedUid] Kernel UID {} is not permitted in MeshSQL --uid-acl",
+                    caller_uid
+                )
+            }),
+        }
+    }
+}
+
 /// Spawns the `0600` Unix Domain Socket listener (`1 Organelle = 1 Socket`),
 /// auto-detecting `meshsql/f1` binary multiplexed sessions (`MSF1`) vs JSON-line CLI sessions!
 #[cfg(unix)]
@@ -668,11 +760,45 @@ pub fn spawn_uds_listener(
     socket_path: &Path,
     node: Arc<MeshSqlNode>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    spawn_uds_listener_with_security(socket_path, node, UdsSecurityConfig::default())
+}
+
+/// Spawns the Unix Domain Socket listener enforcing `UdsSecurityConfig` (`SO_PEERCRED` UID ACL + socket mode).
+#[cfg(unix)]
+pub fn spawn_uds_listener_with_security(
+    socket_path: &Path,
+    node: Arc<MeshSqlNode>,
+    security: UdsSecurityConfig,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    let socket_mode = security.socket_mode & 0o777;
+    if (socket_mode & 0o077) != 0 && security.uid_acl.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing UDS bind: non-private socket mode {:04o} requires an explicit --uid-acl",
+                socket_mode
+            ),
+        ));
+    }
+
+    let parent_mode = if (socket_mode & 0o077) == 0 {
+        0o700
+    } else if (socket_mode & 0o007) == 0 {
+        0o750
+    } else {
+        0o755
+    };
+
     if let Some(parent) = socket_path.parent() {
+        let existed = parent.exists();
         fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        let mode = fs::metadata(parent)?.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
+        if !existed {
+            fs::set_permissions(parent, fs::Permissions::from_mode(parent_mode))?;
+        }
+        let full_mode = fs::metadata(parent)?.permissions().mode();
+        let mode = full_mode & 0o777;
+        let is_sticky = (full_mode & 0o1000) != 0;
+        if parent_mode == 0o700 && !existed && (mode & 0o077) != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
@@ -682,25 +808,47 @@ pub fn spawn_uds_listener(
                 ),
             ));
         }
+        if (mode & 0o002) != 0 || ((mode & 0o020) != 0 && !is_sticky) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing UDS bind: parent directory {} has unguarded writable mode {:o}",
+                    parent.display(),
+                    full_mode & 0o7777
+                ),
+            ));
+        }
     }
     if socket_path.exists() {
         fs::remove_file(socket_path)?;
     }
     let listener = UnixListener::bind(socket_path)?;
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(socket_mode))?;
 
+    let security = Arc::new(security);
     Ok(tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let caller_role = match stream.peer_cred() {
+                Ok(cred) => security.resolve_uid_role(cred.uid()),
+                Err(e) => Err(format!(
+                    "[ErrUnauthorizedUid] Failed to inspect SO_PEERCRED: {}",
+                    e
+                )),
+            };
             let n = node.clone();
             tokio::spawn(async move {
-                handle_uds_connection(stream, n).await;
+                handle_uds_connection(stream, n, caller_role).await;
             });
         }
     }))
 }
 
 #[cfg(unix)]
-async fn handle_uds_connection(stream: UnixStream, node: Arc<MeshSqlNode>) {
+async fn handle_uds_connection(
+    stream: UnixStream,
+    node: Arc<MeshSqlNode>,
+    caller_role: Result<UidSqlRole, String>,
+) {
     let (mut reader, mut writer) = stream.into_split();
     let mut prefix = [0u8; 4];
     let mut read_n = 0usize;
@@ -721,9 +869,41 @@ async fn handle_uds_connection(stream: UnixStream, node: Arc<MeshSqlNode>) {
     }
 
     if read_n == 4 && &prefix == MSF1_MAGIC {
-        handle_f1_stream(reader, writer, node, false).await;
+        match caller_role {
+            Ok(role) => {
+                handle_f1_stream(reader, writer, node, false, role).await;
+            }
+            Err(_) => {
+                let mut tlen_buf = [0u8; 2];
+                if reader.read_exact(&mut tlen_buf).await.is_ok() {
+                    let tlen = u16::from_le_bytes(tlen_buf) as usize;
+                    if tlen <= 4096 {
+                        let mut tok = vec![0u8; tlen];
+                        let _ = reader.read_exact(&mut tok).await;
+                    }
+                }
+                let _ = writer.write_all(MSF1_AUTH_NO).await;
+                let _ = writer.flush().await;
+            }
+        }
         return;
     }
+
+    let role = match caller_role {
+        Ok(r) => r,
+        Err(err_msg) => {
+            let deny = serde_json::json!({
+                "ok": false,
+                "code": "ErrUnauthorizedUid",
+                "error": err_msg,
+            });
+            let mut out = serde_json::to_string(&deny).unwrap_or_else(|_| "{\"ok\":false}".into());
+            out.push('\n');
+            let _ = writer.write_all(out.as_bytes()).await;
+            let _ = writer.flush().await;
+            return;
+        }
+    };
 
     let chained = AsyncReadExt::chain(Cursor::new(prefix[..read_n].to_vec()), reader);
     let mut lines = BufReader::new(chained).lines();
@@ -732,7 +912,7 @@ async fn handle_uds_connection(stream: UnixStream, node: Arc<MeshSqlNode>) {
         if trimmed.is_empty() {
             continue;
         }
-        let reply = dispatch_uds_command(trimmed, &node).await;
+        let reply = dispatch_uds_command_with_role(trimmed, &node, role).await;
         let mut out = serde_json::to_string(&reply).unwrap_or_else(|_| "{\"ok\":false}".into());
         out.push('\n');
         if writer.write_all(out.as_bytes()).await.is_err() {
@@ -749,6 +929,7 @@ async fn handle_f1_stream<R, W>(
     mut writer: W,
     node: Arc<MeshSqlNode>,
     require_token: bool,
+    uid_role: UidSqlRole,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -814,6 +995,7 @@ async fn handle_f1_stream<R, W>(
         };
         let n = node.clone();
         let tx_out = out_tx.clone();
+        let conn_role = uid_role;
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -831,19 +1013,30 @@ async fn handle_f1_stream<R, W>(
                     }
                 }
                 Ok((req_seq, F1Request::Tx { group, dialect, client_id, request_id, statements })) => {
-                    match n
-                        .execute_routed_write(&[group], client_id, request_id, statements, dialect)
-                        .await
-                    {
-                        Ok(res) => encode_f1_tx_response(req_seq, &res),
-                        Err(e) => {
-                            let code = extract_err_code(&e, "TxExecutionError");
-                            encode_f1_error(req_seq, &code, &e)
+                    let mut role_err = None;
+                    for stmt in &statements {
+                        if let Err(ge) = validate_statement_for_uid_role(&stmt.sql, dialect, conn_role) {
+                            role_err = Some(ge);
+                            break;
+                        }
+                    }
+                    if let Some(ge) = role_err {
+                        encode_f1_error(req_seq, ge.code, &ge.to_string())
+                    } else {
+                        match n
+                            .execute_routed_write(&[group], client_id, request_id, statements, dialect)
+                            .await
+                        {
+                            Ok(res) => encode_f1_tx_response(req_seq, &res),
+                            Err(e) => {
+                                let code = extract_err_code(&e, "TxExecutionError");
+                                encode_f1_error(req_seq, &code, &e)
+                            }
                         }
                     }
                 }
                 Ok((req_seq, F1Request::JsonControl { raw_json })) => {
-                    let val = dispatch_uds_command(&raw_json, &n).await;
+                    let val = dispatch_uds_command_with_role(&raw_json, &n, conn_role).await;
                     let json_str =
                         serde_json::to_string(&val).unwrap_or_else(|_| "{\"ok\":false}".into());
                     encode_f1_json_response(req_seq, &json_str)
@@ -939,6 +1132,29 @@ enum SinglePassUdsCommand {
 }
 
 pub async fn dispatch_uds_command(raw: &str, node: &Arc<MeshSqlNode>) -> serde_json::Value {
+    dispatch_uds_command_with_role(raw, node, UidSqlRole::Admin).await
+}
+
+fn require_admin_role(role: UidSqlRole) -> Option<serde_json::Value> {
+    if role == UidSqlRole::Admin {
+        None
+    } else {
+        Some(serde_json::json!({
+            "ok": false,
+            "code": "ErrAdminRoleRequired",
+            "error": format!(
+                "[ErrAdminRoleRequired] Administrative control operation requires 'admin' UID role (caller role: '{}')",
+                role.as_str()
+            ),
+        }))
+    }
+}
+
+pub async fn dispatch_uds_command_with_role(
+    raw: &str,
+    node: &Arc<MeshSqlNode>,
+    role: UidSqlRole,
+) -> serde_json::Value {
     let parsed = match serde_json::from_str::<SinglePassUdsCommand>(raw) {
         Ok(c) => c,
         Err(e) => return serde_json::json!({ "ok": false, "error": format!("InvalidCommand: {}", e) }),
@@ -951,6 +1167,7 @@ pub async fn dispatch_uds_command(raw: &str, node: &Arc<MeshSqlNode>) -> serde_j
             "sqlite_version": rusqlite::version(),
             "cluster_id": node.cluster_id,
             "node_id": node.node_id,
+            "uid_role": role.as_str(),
             "groups": node.all_group_statuses().await,
             "partitions": node.list_partitions().await,
         }),
@@ -960,13 +1177,24 @@ pub async fn dispatch_uds_command(raw: &str, node: &Arc<MeshSqlNode>) -> serde_j
             request_id,
             statements,
             dialect,
-        } => match node
-            .execute_routed_write(&[group], client_id, request_id, statements, dialect)
-            .await
-        {
-            Ok(res) => serde_json::to_value(res).unwrap_or_default(),
-            Err(e) => serde_json::json!({ "ok": false, "error": e }),
-        },
+        } => {
+            for stmt in &statements {
+                if let Err(ge) = validate_statement_for_uid_role(&stmt.sql, dialect, role) {
+                    return serde_json::json!({
+                        "ok": false,
+                        "code": ge.code,
+                        "error": ge.to_string(),
+                    });
+                }
+            }
+            match node
+                .execute_routed_write(&[group], client_id, request_id, statements, dialect)
+                .await
+            {
+                Ok(res) => serde_json::to_value(res).unwrap_or_default(),
+                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+            }
+        }
         SinglePassUdsCommand::Query {
             group,
             sql,
@@ -988,6 +1216,9 @@ pub async fn dispatch_uds_command(raw: &str, node: &Arc<MeshSqlNode>) -> serde_j
             peer_url,
             policy,
         } => {
+            if let Some(deny) = require_admin_role(role) {
+                return deny;
+            }
             let Ok(grp) = node.get_writable_group(&group).await else {
                 return serde_json::json!({ "ok": false, "error": "UnknownGroup" });
             };
@@ -1001,6 +1232,9 @@ pub async fn dispatch_uds_command(raw: &str, node: &Arc<MeshSqlNode>) -> serde_j
             peer_id,
             policy,
         } => {
+            if let Some(deny) = require_admin_role(role) {
+                return deny;
+            }
             let Ok(grp) = node.get_writable_group(&group).await else {
                 return serde_json::json!({ "ok": false, "error": "UnknownGroup" });
             };
@@ -1010,6 +1244,9 @@ pub async fn dispatch_uds_command(raw: &str, node: &Arc<MeshSqlNode>) -> serde_j
             }
         }
         SinglePassUdsCommand::Heal { group } => {
+            if let Some(deny) = require_admin_role(role) {
+                return deny;
+            }
             let Ok(grp) = node.get_writable_group(&group).await else {
                 return serde_json::json!({ "ok": false, "error": "UnknownGroup" });
             };
@@ -1019,6 +1256,9 @@ pub async fn dispatch_uds_command(raw: &str, node: &Arc<MeshSqlNode>) -> serde_j
             }
         }
         SinglePassUdsCommand::SnapshotSeal { group } => {
+            if let Some(deny) = require_admin_role(role) {
+                return deny;
+            }
             let Ok(grp) = node.get_writable_group(&group).await else {
                 return serde_json::json!({ "ok": false, "error": "UnknownGroup" });
             };
@@ -1028,18 +1268,27 @@ pub async fn dispatch_uds_command(raw: &str, node: &Arc<MeshSqlNode>) -> serde_j
             }
         }
         SinglePassUdsCommand::PartitionCreate { partition_id, kind } => {
+            if let Some(deny) = require_admin_role(role) {
+                return deny;
+            }
             match node.create_partition(&partition_id, kind).await {
                 Ok(desc) => serde_json::json!({ "ok": true, "partition": desc }),
                 Err(e) => serde_json::json!({ "ok": false, "error": e }),
             }
         }
         SinglePassUdsCommand::PartitionSeal { partition_id } => {
+            if let Some(deny) = require_admin_role(role) {
+                return deny;
+            }
             match node.seal_partition(&partition_id).await {
                 Ok(desc) => serde_json::json!({ "ok": true, "partition": desc }),
                 Err(e) => serde_json::json!({ "ok": false, "error": e }),
             }
         }
         SinglePassUdsCommand::PartitionDrop { partition_id } => {
+            if let Some(deny) = require_admin_role(role) {
+                return deny;
+            }
             match node.drop_partition(&partition_id).await {
                 Ok(desc) => serde_json::json!({ "ok": true, "partition": desc }),
                 Err(e) => serde_json::json!({ "ok": false, "error": e }),

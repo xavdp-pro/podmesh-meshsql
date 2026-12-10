@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 [package]
 name = "podmesh-meshsql"
-version = "2.6.1"
+version = "2.6.2"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 authors = ["Xavier de Poorter <xavier@xavdp.pro>", "PodMesh Team"]

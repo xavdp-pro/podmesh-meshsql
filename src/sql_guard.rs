@@ -13,12 +13,54 @@
 //!   `ON DUPLICATE KEY UPDATE col = VALUES(col)`) into deterministic `STRICT`-compatible SQLite SQL.
 
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::{Expr, LockType, Query, SelectItem, SetExpr, Statement};
+use sqlparser::ast::{
+    Expr, LockType, OnConflict, OnConflictAction, OnInsert, Query, SelectItem, SetExpr,
+    SqliteOnConflict, Statement,
+};
 use sqlparser::dialect::{GenericDialect, MySqlDialect};
 use sqlparser::parser::Parser;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Kernel `SO_PEERCRED` least-privilege SQL role enforced on Unix Domain Sockets (`--uid-acl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UidSqlRole {
+    /// Full DDL + DML + cluster/partition administrative operations (`DB engine` / migration steward).
+    #[default]
+    Admin,
+    /// Runtime application process (`SELECT`, `INSERT`, `UPDATE`, `DELETE` only; zero `CREATE`/`ALTER`/`DROP`/`TRUNCATE` or admin control ops).
+    AppDml,
+    /// Append-only audit/event writer (`SELECT` and pure non-overwriting `INSERT` only; rejects `UPDATE`, `DELETE`, `REPLACE`, and DDL).
+    AppendOnly,
+    /// Strictly read-only consumer (`SELECT` / `EXPLAIN SELECT` / `Status` only; rejects all `/tx` writes and admin control ops).
+    Reader,
+}
+
+impl UidSqlRole {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "admin" => Ok(Self::Admin),
+            "app" | "app-dml" | "app_dml" | "dml" => Ok(Self::AppDml),
+            "append" | "append-only" | "append_only" => Ok(Self::AppendOnly),
+            "reader" | "read-only" | "read_only" | "ro" => Ok(Self::Reader),
+            other => Err(format!(
+                "Unknown UID SQL role '{}' (expected admin, app, append, or reader)",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::AppDml => "app",
+            Self::AppendOnly => "append",
+            Self::Reader => "reader",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +112,130 @@ impl std::fmt::Display for GuardError {
 
 impl std::error::Error for GuardError {}
 
+/// Enforces kernel `SO_PEERCRED` least-privilege `UidSqlRole` on a write transaction statement.
+pub fn validate_statement_for_uid_role(
+    raw_sql: &str,
+    profile: SqlDialectProfile,
+    role: UidSqlRole,
+) -> Result<(), GuardError> {
+    if role == UidSqlRole::Admin {
+        return Ok(());
+    }
+    if role == UidSqlRole::Reader {
+        return Err(GuardError {
+            code: "ErrWriteForbiddenForReaderRole",
+            message: "Read-only UID role 'reader' is forbidden from executing write transactions"
+                .to_string(),
+        });
+    }
+
+    let trimmed = raw_sql.trim();
+    if trimmed.is_empty() {
+        return Err(GuardError {
+            code: "EmptyStatement",
+            message: "SQL statement cannot be empty".to_string(),
+        });
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    for forbidden_prefix in [
+        "PRAGMA ",
+        "PRAGMA;",
+        "ATTACH ",
+        "DETACH ",
+        "VACUUM",
+        "REINDEX",
+        "ANALYZE",
+    ] {
+        if upper == forbidden_prefix.trim() || upper.starts_with(forbidden_prefix) {
+            return Err(GuardError {
+                code: "ErrDdlForbiddenForAppRole",
+                message: format!(
+                    "Engine/schema directive '{}' requires 'admin' UID role",
+                    forbidden_prefix.trim()
+                ),
+            });
+        }
+    }
+
+    let stmts = match profile {
+        SqlDialectProfile::Standard => Parser::parse_sql(&GenericDialect {}, trimmed),
+        SqlDialectProfile::MysqlCompat => Parser::parse_sql(&MySqlDialect {}, trimmed),
+    }
+    .map_err(|e| GuardError {
+        code: "SqlSyntaxError",
+        message: e.to_string(),
+    })?;
+
+    if stmts.len() != 1 {
+        return Err(GuardError {
+            code: "MultiStatementForbidden",
+            message: "Each statement entry in TransactionCommand must contain exactly 1 statement"
+                .to_string(),
+        });
+    }
+
+    let upper_check = trimmed.to_ascii_uppercase();
+    if role != UidSqlRole::Admin
+        && (upper_check.contains("_MESHSQL_META") || upper_check.contains("_MESHSQL_DEDUP"))
+    {
+        return Err(GuardError {
+            code: "ErrEngineTableForbidden",
+            message: "Internal engine tables (_meshsql_meta, _meshsql_dedup) are restricted to 'admin' UID role"
+                .to_string(),
+        });
+    }
+
+    match role {
+        UidSqlRole::Admin => Ok(()),
+        UidSqlRole::Reader => Err(GuardError {
+            code: "ErrWriteForbiddenForReaderRole",
+            message: "Read-only UID role 'reader' is forbidden from executing write transactions"
+                .to_string(),
+        }),
+        UidSqlRole::AppDml => match &stmts[0] {
+            Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Query(_) => Ok(()),
+            _ => Err(GuardError {
+                code: "ErrDdlForbiddenForAppRole",
+                message: "Application UID role 'app' is restricted to DML (SELECT/INSERT/UPDATE/DELETE); DDL requires 'admin' UID role"
+                    .to_string(),
+            }),
+        },
+        UidSqlRole::AppendOnly => match &stmts[0] {
+            Statement::Query(_) => Ok(()),
+            Statement::Insert(ins) => {
+                let mutates_existing = ins.replace_into
+                    || matches!(ins.or, Some(SqliteOnConflict::Replace))
+                    || matches!(
+                        ins.on,
+                        Some(OnInsert::DuplicateKeyUpdate(_))
+                            | Some(OnInsert::OnConflict(OnConflict {
+                                action: OnConflictAction::DoUpdate(_),
+                                ..
+                            }))
+                    );
+                if mutates_existing {
+                    Err(GuardError {
+                        code: "ErrMutationForbiddenForAppendRole",
+                        message: "Append-only UID role 'append' forbids overwriting REPLACE or ON CONFLICT DO UPDATE"
+                            .to_string(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(GuardError {
+                code: "ErrMutationForbiddenForAppendRole",
+                message: "Append-only UID role 'append' is restricted to pure INSERT and SELECT"
+                    .to_string(),
+            }),
+        },
+    }
+}
+
 /// Inspects and normalizes a write statement prior to Raft log append.
 pub fn validate_and_normalize_write_sql(
     raw_sql: &str,
@@ -100,6 +266,14 @@ pub fn validate_and_normalize_write_sql(
     }
 
     let upper = trimmed.to_ascii_uppercase();
+
+    if upper.contains("'NOW'") || upper.contains("\"NOW\"") {
+        return Err(GuardError {
+            code: "NonDeterministicTimeForbidden",
+            message: "SQLite ('now') time modifiers diverge across replicas; pass explicit ISO-8601 UTC parameters or NOW()/CURRENT_TIMESTAMP"
+                .to_string(),
+        });
+    }
 
     // 1. Fast structural rejections for SQLite-specific unsafe statements
     if upper.starts_with("ATTACH ") || upper.starts_with("DETACH ") {
